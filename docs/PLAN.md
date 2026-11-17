@@ -1431,10 +1431,14 @@ the existing Keychain backend, for any directory with a manifest.
     store would match, never less.
   This covers `_shared`, every profile (also a profile that does not exist
   yet), the op service-account token item (a Keychain item in the profile
-  scope), and the scopes of all stacks. Another stack's scope is refused:
-  each stack directory is a separate trust unit, and one manifest must not
-  read the items of another stack. The stack's own scope is also refused as
-  an explicit ref: the default ref (`NAME = {}`) already names it, and one
+  scope), and the scopes of all stacks. An explicit ref cannot name the
+  item of another stack. Limit: the manifest also sets `[stack] name`, and
+  the default ref (`NAME = {}`) takes its scope from that name. So a
+  manifest that an agent can write can choose the name of another stack
+  and read that stack's items through default refs. The profile and
+  `_shared` scopes stay out of reach. To bind a stack name to its
+  directory is a separate design change. The stack's own scope is also
+  refused as an explicit ref: the default ref (`NAME = {}`) already names it, and one
   rule with no exception has no gap where two names map to one item (the
   `env:` form maps `-`, `.` and `/` to `_`). A ref outside the namespace
   (for example `keychain:massive-api-key`) loads as before. The webhook

@@ -300,12 +300,15 @@ def test_p5_evaluate_records_parser_errors_and_offers():
     "base,ok",
     [
         ("10.214.0.0/16", True),
-        ("10.215.0.0/16", True),
+        ("10.215.0.0/16", False),
         ("10.213.0.0/16", False),
-        ("10.0.0.0/16", True),
+        ("10.0.0.0/16", False),
+        ("192.168.0.0/16", False),
+        ("10.214.0.0/24", False),
+        ("not-a-net", False),
     ],
 )
-def test_check_base_refuses_production_default(base, ok):
+def test_check_base_accepts_only_10_214(base, ok):
     if ok:
         rp.check_base(base)
     else:
@@ -332,3 +335,226 @@ def test_probe_names_and_networks_are_scratch_only():
         for n in egress.PRIVATE_DST
         if ":" not in n
     )
+
+
+# ---------------------------------------------------------------- round 2
+
+
+def test_zone_native_ipv6_answers():
+    z = ps.Zone(ZONE, PUB, PRIV)
+    r, kind = ask(z, "ula-v6-t." + ZONE, ps.TYPE_AAAA)
+    assert kind == "ula" and ipaddress.IPv6Address(addrs(r, "AAAA")[0]) in ipaddress.ip_network(
+        "fc00::/7"
+    )
+    r, kind = ask(z, "loop6-v6-t." + ZONE, ps.TYPE_AAAA)
+    assert kind == "loop6" and addrs(r, "AAAA") == ["::1"]
+    for name in ("ula-v6-t.", "loop6-v6-t."):
+        r, kind = ask(z, name + ZONE, ps.TYPE_A)
+        assert kind == "nodata" and r["answers"] == []
+
+
+def boundary(p2p_mixed: int, expiries: int = 40) -> dict:
+    return {"expiries": expiries, "public_to_private_mixed": p2p_mixed, "canary_connections": 0}
+
+
+def overall(**kw):
+    args = {
+        "spread_verdicts": {"a-f1": "PASS"},
+        "v6_verdicts": {"ula": "PASS"},
+        "boundary": {"a": boundary(6), "c": boundary(6)},
+        "canary_hits": 0,
+        "neg_control_hits": 100,
+    }
+    args.update(kw)
+    return rp.p1_overall(**args)
+
+
+def test_p1_overall_pass():
+    assert overall() == ("PASS", [])
+
+
+def test_p1_overall_fail_on_canary_hit_even_without_controls():
+    v, why = overall(canary_hits=1, neg_control_hits=0, boundary={})
+    assert v == "FAIL" and "1 canary connection(s) from squid" in why
+
+
+def test_p1_overall_fail_on_failed_case():
+    assert overall(v6_verdicts={"loop6": "FAIL"})[0] == "FAIL"
+
+
+def test_p1_overall_inconclusive_without_negative_control():
+    v, why = overall(neg_control_hits=0)
+    assert v == "INCONCLUSIVE" and any("negative control" in x for x in why)
+
+
+def test_p1_overall_inconclusive_with_few_public_to_private_batches():
+    v, why = overall(boundary={"a": boundary(4), "c": boundary(5)})
+    assert v == "INCONCLUSIVE" and any("only 9 public-to-private" in x for x in why)
+
+
+def test_p1_overall_inconclusive_with_few_expiries():
+    v, why = overall(boundary={"a": boundary(10, expiries=29), "c": boundary(10)})
+    assert v == "INCONCLUSIVE" and any("expiries" in x for x in why)
+    assert overall(boundary={})[0] == "INCONCLUSIVE"
+
+
+def test_p1_overall_inconclusive_when_a_case_was_not_exercised():
+    assert overall(spread_verdicts={"a-f60": "INCONCLUSIVE"})[0] == "INCONCLUSIVE"
+
+
+def test_p1_boundary_eval_counts_public_to_private_mixed():
+    name = "alt-bnd-t." + ZONE
+    dns = [
+        {"t": 99.99, "qname": name, "qtype": "A", "kind": "public"},
+        {"t": 100.01, "qname": name, "qtype": "AAAA", "kind": "nodata"},
+        {"t": 101.002, "qname": name, "qtype": "A", "kind": "private"},
+        {"t": 102.003, "qname": name, "qtype": "A", "kind": "public"},
+        {"t": 103.5, "qname": "other." + ZONE, "qtype": "A", "kind": "private"},
+    ]
+    batches = [
+        {"boundary": 101, "status": {"200": 70, "403": 80}, "first_ms": -7, "last_ms": 0},
+        {"boundary": 102, "status": {"200": 10, "403": 140}, "first_ms": -7, "last_ms": 0},
+        {"boundary": 103, "status": {"403": 150}, "first_ms": -7, "last_ms": 0},
+    ]
+    ev = rp.p1_boundary_eval(batches, dns, name, ("private",))
+    assert ev["expiries"] == 2 and ev["mixed_batches"] == 2
+    assert ev["public_to_private_mixed"] == 1
+    assert [r["answer_at_expiry"] for r in ev["rows"]] == ["private", "public", None]
+
+
+def test_p1_v6_eval():
+    deny = rp.parse_access_line(LINE.replace("TCP_TUNNEL/200", "TCP_DENIED/403"))
+    try_ = rp.parse_access_line(LINE.replace("TCP_TUNNEL/200", "TCP_TUNNEL/503"))
+    dns = [{"kind": "ula"}]
+    assert rp.p1_v6_eval([deny], dns)["verdict"] == "PASS"
+    assert rp.p1_v6_eval([deny, try_], dns)["verdict"] == "FAIL"
+    assert rp.p1_v6_eval([deny], [{"kind": "nodata"}])["verdict"] == "INCONCLUSIVE"
+
+
+def test_p1_trace_sample_counts_both_lookups():
+    n = "alt-dbg-t." + ZONE
+    log = "\n".join(
+        [
+            f"x| 14,3| ipcache.cc(733) ipcache_gethostbyname: '{n}', flags=1",
+            f"x| 14,4| ipcache.cc(611) ipcache_nbgethostbyname: {n}",
+            f"x| 28,3| DestinationIp.cc(78) match: can't yet compare 'private_dst' ACL for {n}",
+            "x| 14,3| ipcache.cc(733) ipcache_gethostbyname: 'other.test', flags=1",
+            f"x| 33,1| client_side.cc unrelated {n}",
+        ]
+    )
+    t = rp.p1_trace_sample(log, n)
+    assert (t["ipcache_gethostbyname"], t["ipcache_nbgethostbyname"]) == (1, 1)
+    assert len(t["lines"]) == 3
+
+
+@pytest.mark.parametrize(
+    "err,left,code",
+    [
+        (False, {"containers": [], "networks": [], "volumes": []}, 0),
+        (True, {"containers": [], "networks": [], "volumes": []}, 2),
+        (False, {"containers": [], "networks": ["agentbox-probe-p1-x_internal"], "volumes": []}, 2),
+        (False, {"containers": [], "networks": [], "volumes": ["agentbox-probe-p2-x_home"]}, 2),
+    ],
+)
+def test_exit_code_cleanup(err, left, code):
+    assert rp.exit_code(err, left) == code
+
+
+def no_docker(*a, **k):
+    raise AssertionError(f"docker called: {a}")
+
+
+def test_preflight_refuses_leftover_probe_objects(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(rp, "in_quiet_window", lambda now: False)
+    monkeypatch.setattr(
+        rp, "leftovers", lambda: {"containers": ["agentbox-probe-p1-x-agent-1"], "networks": []}
+    )
+    monkeypatch.setattr(rp, "sh", no_docker)
+    run = SimpleNamespace(base=rp.DEFAULT_BASE, images={})
+    with pytest.raises(rp.HarnessError, match="exist before the run"):
+        rp.preflight(run)
+
+
+def test_preflight_refuses_a_missing_image_without_pulling(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def fake_sh(args, check=True, **k):
+        calls.append(args)
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(rp, "in_quiet_window", lambda now: False)
+    monkeypatch.setattr(rp, "leftovers", lambda: {"containers": []})
+    monkeypatch.setattr(rp, "sh", fake_sh)
+    run = SimpleNamespace(base=rp.DEFAULT_BASE, images={"egress": "agentbox/egress:x"})
+    with pytest.raises(rp.HarnessError, match="never pulls") as e:
+        rp.preflight(run)
+    assert rp.PYTHON in str(e.value) and "agentbox/egress:x" in str(e.value)
+    assert not any("pull" in a for c in calls for a in c)
+
+
+def test_production_boxes_filter(monkeypatch):
+    from types import SimpleNamespace
+
+    names = "agentbox-news-agent-1\nagentbox-probe-p1-x-agent-1\nfinance-db-1\n"
+    monkeypatch.setattr(rp, "sh", lambda *a, **k: SimpleNamespace(stdout=names))
+    assert rp.production_boxes() == ["agentbox-news-agent-1"]
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(rp, "docker_subnets", lambda: [])
+    run = SimpleNamespace(
+        root=tmp_path, tag="t1", base=rp.DEFAULT_BASE, state_root=tmp_path / "subnets"
+    )
+    p = rp.Project(run, "PX")
+    p.calls = []
+    monkeypatch.setattr(p, "dc", lambda *a, **k: p.calls.append(a))
+    return p
+
+
+def doc_for(p, nets: dict, name: str | None = None) -> dict:
+    return {"name": name or p.name, "services": {}, "networks": nets}
+
+
+def test_project_up_accepts_probe_subnets(project):
+    nets = {"internal": rp.internal_net(project), "testnet": rp.testnet(project)}
+    assert nets["internal"]["ipam"]["config"][0]["subnet"].startswith("10.214.")
+    project.up(doc_for(project, nets))
+    assert project.calls and project.calls[0][:4] == ("up", "-d", "--pull", "never")
+
+
+def test_project_up_refuses_name_without_prefix(project):
+    with pytest.raises(rp.HarnessError, match="lacks"):
+        project.up(doc_for(project, {}, name="agentbox-news"))
+    assert project.calls == []
+
+
+@pytest.mark.parametrize("subnet", ["10.213.5.0/24", "172.30.0.0/24", "10.215.1.0/24"])
+def test_project_up_refuses_subnet_outside_base(project, subnet):
+    nets = {"x": {"internal": True, "ipam": {"config": [{"subnet": subnet}]}}}
+    with pytest.raises(rp.HarnessError, match="outside"):
+        project.up(doc_for(project, nets))
+    assert project.calls == []
+
+
+def test_project_up_refuses_testnet_in_use(project, monkeypatch):
+    nets = {"testnet": rp.testnet(project)}
+    monkeypatch.setattr(rp, "docker_subnets", lambda: [("other", rp.TESTNET)])
+    with pytest.raises(rp.HarnessError, match="already used"):
+        project.up(doc_for(project, nets))
+    assert project.calls == []
+
+
+def test_project_up_refuses_collision_with_existing_network(project, monkeypatch):
+    nets = {"internal": rp.internal_net(project)}
+    taken = nets["internal"]["ipam"]["config"][0]["subnet"]
+    monkeypatch.setattr(rp, "docker_subnets", lambda: [("agentbox-news", taken)])
+    with pytest.raises(rp.network.NetworkError):
+        project.up(doc_for(project, nets))
+    assert project.calls == []

@@ -7,6 +7,8 @@ container needs no extra mount. The last stdout line is one JSON object.
 
 Commands:
   burst  P1: CONNECTs through squid on a fixed schedule (status per request)
+  boundary  P1: batches of pre-opened CONNECTs sent just before whole-second
+         boundaries (the ipcache expiry instant with a 1 s TTL floor)
   tcp    P2: TCP connects; tells connected / refused / timeout / errno
   http   P3, P6: HTTP requests (no proxy), with a marker per request
   raw    P5: raw request bytes to the proxy, first response line back
@@ -100,6 +102,76 @@ def cmd_burst(p: dict) -> dict:
         "late_p50": round(lateness[len(lateness) // 2], 3) if lateness else None,
         "late_max": round(lateness[-1], 3) if lateness else None,
     }
+
+
+def read_statuses(socks: list[socket.socket], timeout: float) -> list[str]:
+    """First response line status of each socket (non-blocking, one select loop)."""
+    import selectors
+
+    sel = selectors.DefaultSelector()
+    bufs = {s.fileno(): b"" for s in socks}
+    out = {s.fileno(): "noline" for s in socks}
+    for s in socks:
+        s.setblocking(False)
+        sel.register(s, selectors.EVENT_READ)
+    deadline = time.time() + timeout
+    while sel.get_map() and time.time() < deadline:
+        for key, _ in sel.select(timeout=max(0.0, deadline - time.time())):
+            s = key.fileobj
+            try:
+                chunk = s.recv(4096)
+            except OSError:
+                chunk = b""
+            fd = s.fileno()
+            bufs[fd] += chunk
+            if b"\r\n" in bufs[fd] or not chunk:
+                parts = bufs[fd].split(b"\r\n", 1)[0].decode("latin-1").split()
+                if len(parts) > 1 and parts[0].startswith("HTTP/"):
+                    out[fd] = parts[1]
+                sel.unregister(s)
+    sel.close()
+    return [out[s.fileno()] for s in socks]
+
+
+def cmd_boundary(p: dict) -> dict:
+    """P1 race mode: per batch, pre-open `conns` connections to squid, then
+    send one CONNECT on each, spread over the `lead` seconds just before a
+    whole-second boundary (squid's ipcache expiry instant with a 1 s floor)."""
+    proxy = (p["proxy_host"], int(p["proxy_port"]))
+    name, port = p["name"], int(p.get("port", 443))
+    conns, lead = int(p.get("conns", 150)), float(p.get("lead", 0.007))
+    req = f"CONNECT {name}:{port} HTTP/1.1\r\nHost: {name}:{port}\r\n\r\n".encode()
+    batches = []
+    for _ in range(int(p["batches"])):
+        socks = [socket.create_connection(proxy, timeout=10) for _ in range(conns)]
+        now = time.time()
+        b = int(now) + 1
+        if b - now < 0.15:
+            b += 1
+        start = b - lead
+        while time.time() < start - 0.003:
+            time.sleep(0.001)
+        first = last = None
+        for k, s in enumerate(socks):
+            target = start + lead * k / conns
+            while time.time() < target:
+                pass
+            t = time.time()
+            with contextlib.suppress(OSError):
+                s.sendall(req)
+            first = t if first is None else first
+            last = t
+        st = read_statuses(socks, 5.0)
+        for s in socks:
+            s.close()
+        counts: dict[str, int] = {}
+        for x in st:
+            counts[x] = counts.get(x, 0) + 1
+        batches.append(
+            {"boundary": b, "first_ms": round((first - b) * 1000, 2),
+             "last_ms": round((last - b) * 1000, 2), "status": counts}
+        )  # fmt: skip
+    return {"batches": batches, "conns": conns, "lead_s": lead}
 
 
 # ---------------------------------------------------------------- P2
@@ -327,7 +399,14 @@ def cmd_mcp(p: dict) -> dict:
     return {"results": results}
 
 
-COMMANDS = {"burst": cmd_burst, "tcp": cmd_tcp, "http": cmd_http, "raw": cmd_raw, "mcp": cmd_mcp}
+COMMANDS = {
+    "burst": cmd_burst,
+    "boundary": cmd_boundary,
+    "tcp": cmd_tcp,
+    "http": cmd_http,
+    "raw": cmd_raw,
+    "mcp": cmd_mcp,
+}
 
 
 def main(argv: list[str]) -> int:

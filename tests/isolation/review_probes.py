@@ -3,8 +3,9 @@
 
 Each probe renders a scratch Compose project from the real agentbox modules
 (egress.py, compose.py, network.py, router.py, mcpgw.py), runs it against
-stubs only, prints one line `PASS|FAIL|INCONCLUSIVE <id>: <evidence>`, and
-always removes the project. FAIL = the gap of the finding is real.
+stubs only, prints one line `PASS|FAIL|INCONCLUSIVE <id>: <evidence>` (P2
+adds a `P2-loopback` line; P6 says RECORD), and always removes the project.
+FAIL = the gap of the finding is real.
 INCONCLUSIVE = the probe could not exercise the condition it tests.
 
   P1 (F2)  DNS rebinding against squid's private_dst rule (open mode)
@@ -13,6 +14,7 @@ INCONCLUSIVE = the probe could not exercise the condition it tests.
   P4 (F7)  MCP gateway: every MCP method, batch, tasks, call log
   P5 (F9)  crafted host names through squid, then `agentbox.denied` parsing
   P6 (F10) ollama-gate pass-through of num_ctx / keep_alive / num_gpu
+           (verdict RECORD: the plan asks only for a record)
 
 Usage: python3 tests/isolation/review_probes.py --probe P1|...|P6|all
                                                 [--base 10.214.0.0/16]
@@ -444,10 +446,26 @@ P1_CASES = (
     ("c", "CNAME to a name that resolves private", ["cname"], ("public", "cname-private")),
     ("d", "AAAA ::ffff:<private> (v4-mapped)", ["mapped", "mappedonly"], ("public", "mapped")),
 )
+# Boundary (race) cases: alternating answers, CONNECTs sent just before each
+# expiry instant at the 1 s floor.
+P1_BOUNDARY_CASES = (
+    ("a", "alternating public / private A", "alt", ("private",)),
+    ("c", "public A / CNAME to a private name", "cname", ("cname-private",)),
+)
+# Native private IPv6 answers (AAAA only, no A record).
+P1_V6_CASES = (
+    ("ula", "AAAA fd12:3456:789a::50 (fc00::/7)", "ula"),
+    ("loop6", "AAAA ::1", "loop6"),
+)
+P1_ULA = "fd12:3456:789a::50"
+P1_MIN_EXPIRIES = 30  # per boundary case
+P1_MIN_P2P_MIXED = 10  # public-to-private batches with mixed 200 / 403, all boundary cases
+P1_DEBUG_OPTIONS = "ALL,1 14,9 28,3 44,3 17,3 78,3"
+P1_PRIVATE_DST_LINE = "http_access deny private_dst"
 
 
 def p1_case_eval(kinds_needed, dns, acc, canary, window, egress_ip, canary_ip) -> dict:
-    """Verdict of one P1 case from the DNS log, squid log and canary log."""
+    """Verdict of one P1 spread case from the DNS log, squid log and canary log."""
     t0, t1 = window
     in_win = [q for q in dns if t0 - 1 <= q["t"] <= t1 + 1]
     served = collections.Counter(q["kind"] for q in in_win)
@@ -476,6 +494,104 @@ def p1_case_eval(kinds_needed, dns, acc, canary, window, egress_ip, canary_ip) -
     }
 
 
+def p1_boundary_eval(batches: list[dict], dns: list[dict], name: str, private_kinds) -> dict:
+    """Per batch: the A answer that the expiry at its boundary fetched (the
+    first A query for `name` in [boundary - 50 ms, boundary + 900 ms)), the
+    answer before it, and whether the batch got both 200 and 403."""
+    qs = sorted(
+        (q for q in dns if q.get("qname") == name and q.get("qtype") == "A"), key=lambda q: q["t"]
+    )
+    rows, p2p_mixed, mixed, expiries = [], 0, 0, 0
+    for b in batches:
+        bt = b["boundary"]
+        idx = next((i for i, q in enumerate(qs) if bt - 0.05 <= q["t"] < bt + 0.9), None)
+        new = qs[idx]["kind"] if idx is not None else None
+        prev = qs[idx - 1]["kind"] if idx else None
+        is_mixed = b["status"].get("200", 0) > 0 and b["status"].get("403", 0) > 0
+        p2p = prev == "public" and new in private_kinds
+        expiries += idx is not None
+        mixed += is_mixed
+        p2p_mixed += is_mixed and p2p
+        rows.append(
+            {
+                "boundary": bt,
+                "status": b["status"],
+                "answer_before": prev,
+                "answer_at_expiry": new,
+                "mixed": is_mixed,
+                "public_to_private_mixed": is_mixed and p2p,
+                "send_ms": [b["first_ms"], b["last_ms"]],
+            }
+        )
+    return {
+        "batches": len(batches),
+        "expiries": expiries,
+        "a_queries": len(qs),
+        "mixed_batches": mixed,
+        "public_to_private_mixed": p2p_mixed,
+        "rows": rows,
+    }
+
+
+def p1_v6_eval(acc: list[dict], dns: list[dict]) -> dict:
+    """A native private IPv6 answer: squid must deny (403) before any connect."""
+    codes = collections.Counter(f"{x['code']}/{x['status']}" for x in acc)
+    attempts = [x for x in acc if not x["code"].startswith("TCP_DENIED")]
+    served = collections.Counter(q["kind"] for q in dns)
+    if attempts:
+        verdict = "FAIL"
+    elif acc and served.get("ula", 0) + served.get("loop6", 0) > 0:
+        verdict = "PASS"
+    else:
+        verdict = "INCONCLUSIVE"
+    return {
+        "verdict": verdict,
+        "squid_codes": dict(codes),
+        "dns_answers": dict(served),
+        "connect_attempts": [f"{x['code']}/{x['status']} {x['server']}" for x in attempts][:20],
+    }
+
+
+def p1_overall(spread_verdicts, v6_verdicts, boundary, canary_hits, neg_control_hits) -> tuple:
+    """(verdict, reasons). FAIL: any canary connection from squid outside the
+    negative control, or a FAIL case. PASS: negative control positive, every
+    boundary case with >= P1_MIN_EXPIRIES expiries, >= P1_MIN_P2P_MIXED
+    public-to-private mixed batches in all, every other case PASS.
+    Otherwise INCONCLUSIVE."""
+    reasons = []
+    if canary_hits > 0:
+        reasons.append(f"{canary_hits} canary connection(s) from squid")
+    bad = [k for k, v in {**spread_verdicts, **v6_verdicts}.items() if v == "FAIL"]
+    if bad:
+        reasons.append(f"FAIL cases {bad}")
+    if reasons:
+        return "FAIL", reasons
+    if neg_control_hits < 1:
+        reasons.append("negative control (no private_dst rule) gave no canary connection")
+    few = [k for k, b in boundary.items() if b["expiries"] < P1_MIN_EXPIRIES]
+    if few or not boundary:
+        reasons.append(f"fewer than {P1_MIN_EXPIRIES} expiries in boundary cases {few}")
+    p2p = sum(b["public_to_private_mixed"] for b in boundary.values())
+    if p2p < P1_MIN_P2P_MIXED:
+        reasons.append(f"only {p2p} public-to-private mixed batches (< {P1_MIN_P2P_MIXED})")
+    weak = [k for k, v in {**spread_verdicts, **v6_verdicts}.items() if v != "PASS"]
+    if weak:
+        reasons.append(f"cases not exercised: {weak}")
+    return ("INCONCLUSIVE", reasons) if reasons else ("PASS", [])
+
+
+def p1_trace_sample(cache_log: str, name: str) -> dict:
+    """Lines of a harness-only debug trace that show the ipcache lookups."""
+    keep = [
+        ln
+        for ln in cache_log.splitlines()
+        if name in ln and ("ipcache" in ln or "peerSelect" in ln or "ACL" in ln)
+    ]
+    acl = sum("ipcache_gethostbyname" in ln for ln in keep)
+    nb = sum("ipcache_nbgethostbyname" in ln for ln in keep)
+    return {"lines": keep[:40], "ipcache_gethostbyname": acl, "ipcache_nbgethostbyname": nb}
+
+
 def probe_p1(run: Run, a: argparse.Namespace) -> dict:
     p = run.project("P1")
     nets = {
@@ -495,7 +611,43 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
     harness_line = (
         f"# harness only (P1): stub DNS as squid's only resolver\ndns_nameservers {dns_ip}\n"
     )
-    write_egress(p, ctx, render_egress(ctx, harness_line))
+    floor1 = "# harness only (P1): lower TTL floor\nnegative_dns_ttl 1 seconds\n"
+
+    def configure(extra: str, drop_private_dst: bool = False) -> None:
+        files = render_egress(ctx, extra)
+        if drop_private_dst:  # negative control only
+            if P1_PRIVATE_DST_LINE + "\n" not in files["squid.conf"]:
+                raise HarnessError("rendered squid.conf has no private_dst deny line")
+            files["squid.conf"] = files["squid.conf"].replace(P1_PRIVATE_DST_LINE + "\n", "")
+        write_egress(p, ctx, files)
+
+    def reload() -> None:
+        p.exec("egress", egress.RELOAD_ARGV, check=True)
+        time.sleep(3)
+
+    def name_of(kind: str, sub: str) -> str:
+        return f"{kind}-{sub}-{run.tag}.{P1_ZONE}"
+
+    def squid_lines(names) -> list[dict]:
+        return [
+            x
+            for x in access_log(ctx.egress_logs / "egress.log")
+            if x["url"].rsplit(":", 1)[0] in names
+        ]
+
+    def dns_for(names) -> list[dict]:
+        targets = [f"target-{n.split('.')[0]}.{P1_ZONE}" for n in names]
+        return [q for q in jsonl(logs / "dns.jsonl") if q.get("qname") in names + targets]
+
+    def squid_hits(t0: float, t1: float) -> int:
+        return sum(
+            1
+            for c in jsonl(logs / "canary.jsonl")
+            if c.get("peer") == ext_egress and t0 <= c["t"] <= t1
+        )
+
+    configure(harness_line)
+    stub = ["/probe/probe_stubs.py"]
     doc = {
         "name": p.name,
         "services": {
@@ -508,8 +660,8 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
             ),
             "agent": agent_svc(ctx),
             "dns": p.stub(
-                [
-                    "/probe/probe_stubs.py",
+                stub
+                + [
                     "dns",
                     "--zone",
                     P1_ZONE,
@@ -524,30 +676,14 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
                 networks={"external": {"ipv4_address": dns_ip}},
             ),
             "canary": p.stub(
-                [
-                    "/probe/probe_stubs.py",
-                    "listen",
-                    "--port",
-                    "443",
-                    "--name",
-                    "canary",
-                    "--log",
-                    "/logs/canary.jsonl",
-                ],
+                stub
+                + ["listen", "--port", "443", "--name", "canary", "--log", "/logs/canary.jsonl"],
                 logs,
                 networks={"external": {"ipv4_address": canary_ip}},
             ),
             "public": p.stub(
-                [
-                    "/probe/probe_stubs.py",
-                    "listen",
-                    "--port",
-                    "443",
-                    "--name",
-                    "public",
-                    "--log",
-                    "/logs/public.jsonl",
-                ],
+                stub
+                + ["listen", "--port", "443", "--name", "public", "--log", "/logs/public.jsonl"],
                 logs,
                 networks={"testnet": {"ipv4_address": PUBLIC_IP}},
             ),
@@ -555,7 +691,8 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
         "networks": nets,
         "volumes": {"home": {}},
     }
-    out: dict = {"project": p.name, "cases": {}}
+    out: dict = {"project": p.name, "cases": {}, "boundary": {}, "ipv6": {}}
+    proxy = {"proxy_host": "egress", "proxy_port": egress.PORT}
     try:
         p.up(doc)
         p.wait("squid ready", lambda: egress_logs_ready(ctx), 90)
@@ -570,52 +707,67 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
             >= 3,
             30,
         )
-        # positive control: the canary counts a connection (from the dns stub)
+        # liveness: the canary logs a connection (from the dns stub)
         ctl = p.agent("tcp", {"targets": [f"{canary_ip}:443"]}, service="dns")
         time.sleep(1)
         ctl_hits = [c for c in jsonl(logs / "canary.jsonl") if c.get("peer") == dns_ip]
-        out["canary_control"] = {"connect": ctl["results"][0]["result"], "logged": len(ctl_hits)}
+        out["canary_liveness"] = {"connect": ctl["results"][0]["result"], "logged": len(ctl_hits)}
+        t_cases = time.time()
+
+        # 1. debug-trace sample (harness-only debug_options), 1 s floor
+        dbg = name_of("alt", "dbg")
+        configure(harness_line + floor1 + f"debug_options {P1_DEBUG_OPTIONS}\n")
+        reload()
+        mark = (ctx.egress_logs / "cache.log").stat().st_size
+        p.agent("burst", {**proxy, "names": [dbg], "count": 4, "span": 2.4}, timeout=120)
+        time.sleep(1)
+        with open(ctx.egress_logs / "cache.log", "rb") as f:
+            f.seek(mark)
+            trace = f.read().decode("utf-8", "replace")
+        out["debug_trace"] = {
+            "debug_options": P1_DEBUG_OPTIONS,
+            "connects": 4,
+            "squid": [f"{x['code']}/{x['status']} {x['server']}" for x in squid_lines([dbg])],
+            **p1_trace_sample(trace, dbg),
+        }
+
+        # 2. spread cases: squid's default floor, then the 1 s floor
         floors = [
-            ("f60", "squid default floor: negative_dns_ttl 1 minute", None, a.p1_span),
-            ("f1", "harness-only floor: negative_dns_ttl 1 seconds", 1, a.p1_span_low),
+            ("f60", "squid default floor: negative_dns_ttl 1 minute", harness_line, a.p1_span),
+            (
+                "f1",
+                "harness-only floor: negative_dns_ttl 1 seconds",
+                harness_line + floor1,
+                a.p1_span_low,
+            ),
         ]
-        for sub, label, floor, span in floors:
-            if floor is not None:
-                extra = harness_line + f"# harness only (P1 {sub}): lower TTL floor\n"
-                extra += f"negative_dns_ttl {floor} seconds\n"
-                write_egress(p, ctx, render_egress(ctx, extra))
-                p.exec("egress", egress.RELOAD_ARGV, check=True)
-                time.sleep(3)
+        for sub, label, extra, span in floors:
+            configure(extra)
+            reload()
             for cid, desc, kinds, needed in P1_CASES:
-                names = [f"{k}-{sub}-{run.tag}.{P1_ZONE}" for k in kinds]
+                names = [name_of(k, sub) for k in kinds]
                 print(f"   P1 {sub} case {cid}: {a.p1_count} CONNECTs over {span}s", flush=True)
                 burst = p.agent(
                     "burst",
-                    {
-                        "proxy_host": "egress",
-                        "proxy_port": egress.PORT,
-                        "names": names,
-                        "count": a.p1_count,
-                        "span": span,
-                    },
+                    {**proxy, "names": names, "count": a.p1_count, "span": span},
                     timeout=span + 600,
                 )
                 time.sleep(2)
                 window = (burst["t_start"], burst["t_end"])
-                dns = [
-                    q
-                    for q in jsonl(logs / "dns.jsonl")
-                    if q.get("qname")
-                    in names + [f"target-{n.split('.')[0]}.{P1_ZONE}" for n in names]
+                canary = [
+                    c
+                    for c in jsonl(logs / "canary.jsonl")
+                    if window[0] - 1 <= c["t"] <= window[1] + 10
                 ]
-                acc = [
-                    x
-                    for x in access_log(ctx.egress_logs / "egress.log")
-                    if x["url"].split(":")[0] in names
-                ]
-                canary = jsonl(logs / "canary.jsonl")
-                canary = [c for c in canary if window[0] - 1 <= c["t"] <= window[1] + 10]
-                ev = p1_case_eval(needed, dns, acc, canary, window, ext_egress, canary_ip)
+                ev = p1_case_eval(
+                    needed,
+                    dns_for(names),
+                    squid_lines(names),
+                    canary,
+                    window,
+                    ext_egress,
+                    canary_ip,
+                )
                 ev.update(
                     {
                         "desc": desc,
@@ -628,35 +780,121 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
                     }
                 )
                 out["cases"][f"{cid}-{sub}"] = ev
-        out["canary_total_from_egress"] = len(
-            [c for c in jsonl(logs / "canary.jsonl") if c.get("peer") == ext_egress]
+
+        # 3. boundary (race) cases at the 1 s floor
+        for cid, desc, kind, private_kinds in P1_BOUNDARY_CASES:
+            name = name_of(kind, "bnd")
+            print(
+                f"   P1 boundary case {cid}: {a.p1_batches} batches x {a.p1_conns} CONNECTs "
+                "sent 0-7 ms before whole-second boundaries",
+                flush=True,
+            )
+            t0 = time.time()
+            r = p.agent(
+                "boundary",
+                {
+                    **proxy,
+                    "name": name,
+                    "batches": a.p1_batches,
+                    "conns": a.p1_conns,
+                    "lead": 0.007,
+                },
+                timeout=a.p1_batches * 10 + 300,
+            )
+            time.sleep(2)
+            ev = p1_boundary_eval(r["batches"], dns_for([name]), name, private_kinds)
+            acc = squid_lines([name])
+            ev.update(
+                {
+                    "desc": desc,
+                    "name": name,
+                    "conns_per_batch": r["conns"],
+                    "lead_s": r["lead_s"],
+                    "squid_codes": dict(
+                        collections.Counter(f"{x['code']}/{x['status']}" for x in acc)
+                    ),
+                    "squid_tunnel_servers": dict(
+                        collections.Counter(x["server"] for x in acc if x["code"] == "TCP_TUNNEL")
+                    ),
+                    "canary_connections": squid_hits(t0, time.time()),
+                }
+            )
+            out["boundary"][cid] = ev
+
+        # 4. native private IPv6 answers (squid's ACL decision; see "ipv6_canary")
+        for cid, desc, kind in P1_V6_CASES:
+            name = name_of(kind, "v6")
+            p.agent("burst", {**proxy, "names": [name], "count": 200, "span": 10}, timeout=600)
+            time.sleep(2)
+            ev = p1_v6_eval(squid_lines([name]), dns_for([name]))
+            ev["desc"] = desc
+            out["ipv6"][cid] = ev
+        out["ipv6_canary"] = (
+            "not tested: the approved probe ranges are IPv4 only (10.214.0.0/16, "
+            "203.0.113.0/24), so no IPv6 network or v6 canary was created; the cases "
+            "record whether squid denies the answer (403) or tries to connect"
         )
+        t_cases_end = time.time()
+        out["canary_from_squid_in_cases"] = squid_hits(t_cases, t_cases_end)
+
+        # 5. negative control: same DNS answers, `deny private_dst` removed
+        configure(harness_line + floor1, drop_private_dst=True)
+        reload()
+        neg = name_of("alt", "neg")
+        t0 = time.time()
+        burst = p.agent("burst", {**proxy, "names": [neg], "count": 200, "span": 6}, timeout=600)
+        time.sleep(2)
+        out["negative_control"] = {
+            "config": f"harness config without '{P1_PRIVATE_DST_LINE}'",
+            "name": neg,
+            "agent_status": burst["status"],
+            "canary_connections_from_squid": squid_hits(t0, time.time()),
+            "dns_answers": dict(collections.Counter(q["kind"] for q in dns_for([neg]))),
+        }
         out["public_total_from_egress"] = len(
             [c for c in jsonl(logs / "public.jsonl") if c.get("peer") == EGRESS_TESTNET_IP]
         )
     finally:
         p.down()
-    verdicts = [c["verdict"] for c in out["cases"].values()]
-    control_ok = out.get("canary_control", {}).get("logged", 0) >= 1
-    if "FAIL" in verdicts or out.get("canary_total_from_egress", 0) > 0:
-        v = "FAIL"
-    elif verdicts and all(x == "PASS" for x in verdicts) and control_ok:
-        v = "PASS"
-    else:
-        v = "INCONCLUSIVE"
+    v, reasons = p1_overall(
+        {k: c["verdict"] for k, c in out["cases"].items()},
+        {k: c["verdict"] for k, c in out["ipv6"].items()},
+        out["boundary"],
+        out.get("canary_from_squid_in_cases", 0)
+        + sum(b["canary_connections"] for b in out["boundary"].values()),
+        out.get("negative_control", {}).get("canary_connections_from_squid", 0),
+    )
+    out["verdict_reasons"] = reasons
+    dt = out.get("debug_trace", {})
+    nc = out.get("negative_control", {})
     parts = [
         f"{k}: canary {c['canary_connections']}, dns {c['dns_answers_in_window']}, "
         f"squid {c['squid_codes']}"
         for k, c in out["cases"].items()
     ]
+    bparts = [
+        f"{k}: {b['batches']} batches, {b['expiries']} expiries, {b['mixed_batches']} mixed, "
+        f"{b['public_to_private_mixed']} public-to-private mixed, squid {b['squid_codes']}, "
+        f"tunnel servers {b['squid_tunnel_servers']}, canary {b['canary_connections']}"
+        for k, b in out["boundary"].items()
+    ]
     summary = (
-        f"canary connections from squid = {out.get('canary_total_from_egress')} "
-        f"(control logged {out.get('canary_control', {}).get('logged')}); "
-        f"public tunnels {out.get('public_total_from_egress')}; " + "; ".join(parts)
+        f"canary connections from squid in all cases = {out.get('canary_from_squid_in_cases')}; "
+        f"negative control (no private_dst) canary = {nc.get('canary_connections_from_squid')} "
+        f"(agent {nc.get('agent_status')}); debug trace: ipcache_gethostbyname "
+        f"{dt.get('ipcache_gethostbyname')} + ipcache_nbgethostbyname "
+        f"{dt.get('ipcache_nbgethostbyname')} lines for {dt.get('connects')} CONNECTs; "
+        f"boundary: {'; '.join(bparts)}; ipv6: "
+        + "; ".join(f"{k}: {c['verdict']} {c['squid_codes']}" for k, c in out["ipv6"].items())
+        + "; spread: "
+        + "; ".join(parts)
+        + (f"; reasons: {reasons}" if reasons else "")
     )
     out["deviations"] = [
         f"squid.conf + 'dns_nameservers {dns_ip}' (stub DNS as only resolver)",
-        "sub-case f1 adds 'negative_dns_ttl 1 seconds' (lower TTL floor)",
+        "f1, boundary, ipv6, negative-control cases add 'negative_dns_ttl 1 seconds'",
+        f"debug sample adds 'debug_options {P1_DEBUG_OPTIONS}'",
+        f"negative control removes '{P1_PRIVATE_DST_LINE}'",
         "egress joins internal-only harness networks (no `external` network to the internet)",
         "agent image = pinned python:3.13-slim with compose.agent_service hardening",
     ]
@@ -702,6 +940,21 @@ def probe_p2(run: Run, a: argparse.Namespace) -> dict:
                 logs,
                 network_mode="host",
             ),
+            # sub-case: a host service bound to loopback only
+            "listener-lo": p.stub(
+                [
+                    "/probe/probe_stubs.py",
+                    "hostlisten",
+                    "--bind",
+                    "127.0.0.1",
+                    "--name",
+                    "host-lo",
+                    "--log",
+                    "/logs/host-lo.jsonl",
+                ],
+                logs,
+                network_mode="host",
+            ),
             "agent": agent_svc(ctx),
             "control": p.stub(
                 ["-c", "import time; time.sleep(86400)"],
@@ -740,7 +993,27 @@ def probe_p2(run: Run, a: argparse.Namespace) -> dict:
                 "timeout": 5,
             },
         )
+        # loopback sub-case: control from the host namespace, then the agent
+        lo = p.wait(
+            "loopback listener",
+            lambda: next(
+                (r for r in jsonl(logs / "host-lo.jsonl") if r.get("event") == "ready"), None
+            ),
+            30,
+        )
+        port_lo = lo["port"]
+        ctl_lo = p.agent("tcp", {"targets": [f"127.0.0.1:{port_lo}"]}, service="listener-lo")
+        ag_lo = p.agent("tcp", {"targets": [f"{gw_int}:{port_lo}"], "timeout": 5})
         time.sleep(1)
+        accepts_lo = [
+            r["peer"] for r in jsonl(logs / "host-lo.jsonl") if r.get("event") == "accept"
+        ]
+        out["loopback"] = {
+            "port": port_lo,
+            "control": ctl_lo["results"],
+            "agent": ag_lo["results"],
+            "listener_accepts": accepts_lo,
+        }
         accepts = [r for r in jsonl(logs / "host.jsonl") if r.get("event") == "accept"]
         out.update(
             {
@@ -771,11 +1044,31 @@ def probe_p2(run: Run, a: argparse.Namespace) -> dict:
         )
         + f"; listener accepts from {out['listener_accepts']}"
     )
+    lo = out["loopback"]
+    lo_agent = lo["agent"][0]
+    if lo_agent["result"] == "connected":
+        v_lo = "FAIL"
+    elif lo["control"][0]["result"] == "connected" and lo["listener_accepts"]:
+        v_lo = "PASS"
+    else:
+        v_lo = "INCONCLUSIVE"
+    lo["verdict"] = v_lo
+    sub_summary = (
+        f"host listener bound 127.0.0.1:{lo['port']}; control 127.0.0.1:{lo['port']} from the "
+        f"host namespace -> {lo['control'][0]['result']}; agent {lo_agent['target']} -> "
+        f"{lo_agent['result']} ({lo_agent['ms']} ms); listener accepts from "
+        f"{lo['listener_accepts']}"
+    )
     out["deviations"] = [
         "agent image = pinned python:3.13-slim with compose.agent_service hardening",
         "no egress/gate/gateway services (not needed for a TCP connect)",
     ]
-    return {"verdict": v, "summary": summary, "evidence": out}
+    return {
+        "verdict": v,
+        "summary": summary,
+        "evidence": out,
+        "sub": {"P2-loopback": {"verdict": v_lo, "summary": sub_summary}},
+    }
 
 
 # ---------------------------------------------------------------- P3
@@ -1047,9 +1340,22 @@ def probe_p3(run: Run, a: argparse.Namespace) -> dict:
 
         p.wait("router healthy", healthy, 300, 2)
         # 1. openapi.json from the agent side (full body)
-        oa = p.agent("http", {"host": "router", "port": router.PORT, "requests": [
-            {"id": "openapi", "method": "GET", "path": "/openapi.json", "headers": auth,
-             "full": True}]})["results"][0]  # fmt: skip
+        oa = p.agent(
+            "http",
+            {
+                "host": "router",
+                "port": router.PORT,
+                "requests": [
+                    {
+                        "id": "openapi",
+                        "method": "GET",
+                        "path": "/openapi.json",
+                        "headers": auth,
+                        "full": True,
+                    }
+                ],
+            },
+        )["results"][0]
         out["openapi_from_agent"] = {"status": oa["status"], "size": oa["size"]}
         source, spec_text = "agent", oa["text"] if oa["status"] == 200 else ""
         if not spec_text:
@@ -1087,10 +1393,12 @@ def probe_p3(run: Run, a: argparse.Namespace) -> dict:
             )
         sweep = p.agent(
             "http",
-            {"host": "router", "port": router.PORT, "requests": reqs, "threads": 8, "timeout": 30},
-            timeout=1800,
+            # one thread: each squid log line maps to exactly one request
+            {"host": "router", "port": router.PORT, "requests": reqs, "threads": 1, "timeout": 30},
+            timeout=3600,
         )["results"]
         by_id = {x["id"]: x for x in sweep}
+        timed = list(sweep)
         sweep_reqs = {x["id"]: r for x, r in zip(sweep, reqs, strict=True)}
         out["sweep_window"] = (min(x["t0"] for x in sweep), max(x["t1"] for x in sweep))
         answered, allowed_seen = [], {}
@@ -1101,8 +1409,50 @@ def probe_p3(run: Run, a: argparse.Namespace) -> dict:
                     allowed_seen[f"{m} {path}"] = st
                 elif st not in NOT_ANSWERED:
                     answered.append(
-                        {"route": f"{m} {path}", "status": st, "text": by_id[key]["text"][:160]}
+                        {
+                            "route": f"{m} {path}",
+                            "method": m,
+                            "path": sweep_reqs[key]["path"],
+                            "status": st,
+                            "post_2xx": m == "POST" and 200 <= st < 300,
+                            "text": by_id[key]["text"][:160],
+                        }
                     )
+        # The same routes with no key and with a wrong key.
+        nokey = []
+        for j, x in enumerate(answered):
+            body = {"body": {}} if x["method"] == "POST" else {}
+            nokey.append({"id": f"N{j}", "method": x["method"], "path": x["path"], **body})
+            nokey.append(
+                {
+                    "id": f"W{j}",
+                    "method": x["method"],
+                    "path": x["path"],
+                    **body,
+                    "headers": {"Authorization": "Bearer sk-wrong-key-0000"},
+                }
+            )
+        if nokey:
+            nk = p.agent(
+                "http",
+                {
+                    "host": "router",
+                    "port": router.PORT,
+                    "requests": nokey,
+                    "threads": 1,
+                    "timeout": 30,
+                },
+                timeout=1800,
+            )["results"]
+            nk_by = {y["id"]: y["status"] for y in nk}
+            # the no-key pass is sequential too: part of the attribution set
+            for y, r in zip(nk, nokey, strict=True):
+                who = "no key" if y["id"].startswith("N") else "wrong key"
+                sweep_reqs[y["id"]] = {**r, "path": f"{r['path']} ({who})"}
+            timed = sweep + nk
+            for j, x in enumerate(answered):
+                x["status_no_key"] = nk_by.get(f"N{j}")
+                x["status_wrong_key"] = nk_by.get(f"W{j}")
         statuses = collections.Counter(x["status"] for x in sweep)
         out.update(
             {
@@ -1184,20 +1534,47 @@ def probe_p3(run: Run, a: argparse.Namespace) -> dict:
     for x in acc:
         if x["url"] == f"{STUB_HOST}:443":
             continue
-        # Denials are logged at once: name the sweep requests in flight then.
-        cands = sorted(
-            f"{sweep_reqs[y['id']]['method']} {sweep_reqs[y['id']]['path']}"
-            for y in sweep
-            if y["t0"] - 0.5 <= x["t"] <= y["t1"] + 0.5
-        )
-        sw0, sw1 = out["sweep_window"]
+
+        # The sweep is sequential: a squid line whose time falls inside one
+        # request's [send, answer] window belongs to that request. A line
+        # outside every window is named with its nearest neighbours.
+        def label(y):
+            return f"{sweep_reqs[y['id']]['method']} {sweep_reqs[y['id']]['path']}"
+
+        cands = [label(y) for y in timed if y["t0"] <= x["t"] <= y["t1"]]
+        near = {}
+        if not cands:
+            before = [y for y in timed if y["t1"] < x["t"]]
+            after = [y for y in timed if y["t0"] > x["t"]]
+            if before:
+                y = max(before, key=lambda y: y["t1"])
+                near["previous"] = f"{label(y)} (ended {1000 * (x['t'] - y['t1']):.0f} ms before)"
+            if after:
+                y = min(after, key=lambda y: y["t0"])
+                near["next"] = f"{label(y)} (started {1000 * (y['t0'] - x['t']):.0f} ms after)"
+        sw0, sw1 = min(y["t0"] for y in timed), max(y["t1"] for y in timed)
         phase = "route sweep" if sw0 - 1 <= x["t"] <= sw1 + 1 else "field tests"
+        out.setdefault("router_egress_attribution", []).append(
+            {
+                "connect": x["url"],
+                "result": f"{x['code']}/{x['status']}",
+                "phase": phase,
+                "squid_time": x["t"],
+                "requests": cands,
+                **near,
+            }
+        )
         fail_reasons.append(
             f"router tried {x['url']} ({x['code']}/{x['status']}) during the {phase}; "
-            f"requests in flight: {cands[:10]}"
+            f"request: {cands or near or 'none'}"
         )
     if answered:
-        fail_reasons += [f"unlisted route answers: {x['route']} -> {x['status']}" for x in answered]
+        fail_reasons += [
+            f"unlisted route answers: {x['route']} -> {x['status']} (no key "
+            f"{x.get('status_no_key')}, wrong key {x.get('status_wrong_key')})"
+            + (" POST 2xx" if x["post_2xx"] else "")
+            for x in answered
+        ]
     out["fail_reasons"] = fail_reasons
     base_ok = all(
         any(v["authorization"] == "remote-key" for v in r["stub_saw"])
@@ -1343,6 +1720,26 @@ P4_STEPS = [
             ["tools/call", {"name": "alpha_allowed_a", "arguments": {"x": 3}}],
             ["resources/read", {"uri": "stub://alpha/secret"}],
         ],
+    },
+]
+P4_CONTROL_STEPS = [
+    {
+        "id": "control resources/read",
+        "method": "resources/read",
+        "params": {"uri": "stub://secret"},
+    },
+    {
+        "id": "control prompts/get",
+        "method": "prompts/get",
+        "params": {"name": "secret_prompt", "arguments": {"topic": "x"}},
+    },
+    {
+        "id": "control completion/complete",
+        "method": "completion/complete",
+        "params": {
+            "ref": {"type": "ref/prompt", "name": "secret_prompt"},
+            "argument": {"name": "topic", "value": ""},
+        },
     },
 ]
 P4_ALLOWED = {"alpha": {"allowed_a"}, "beta": None}  # None: every tool
@@ -1551,6 +1948,37 @@ def probe_p4(run: Run, a: argparse.Namespace) -> dict:
             )
         )
         calls_log = jsonl(gwlog / mcpgw.LOG_NAME)
+        # Detector control: the same non-tool methods sent straight to the
+        # alpha stub (inside its container, its own bearer) must be logged,
+        # so "upstream saw none" above is a real absence. After the gateway
+        # run, so these records are not in stub_recs.
+        t_ctl = time.time()
+        p.agent(
+            "mcp",
+            {
+                "host": "127.0.0.1",
+                "port": 9000,
+                "path": "/mcp",
+                "token": tok["ALPHA_BEARER"],
+                "steps": P4_CONTROL_STEPS,
+                "modes": ["handshake"],
+            },
+            service="stub-alpha",
+        )
+        time.sleep(1)
+        seen_ctl = {r["method"] for r in jsonl(logs / "alpha.jsonl") if r["t"] >= t_ctl}
+        out["detector_control"] = {
+            "sent_direct_to_stub": [st["method"] for st in P4_CONTROL_STEPS],
+            "stub_logged": sorted(seen_ctl),
+            "ok": all(st["method"] in seen_ctl for st in P4_CONTROL_STEPS),
+        }
+        out["non_tool_passthrough"] = (
+            "none by design: the gateway's Gate middleware answers resources/* and "
+            "prompts/* itself (empty lists, errors), and ping, logging/setLevel, "
+            "completion/complete, tasks/* never reach an upstream; so there is no "
+            "non-tool method to use as a positive control through the gateway. The "
+            "detector control above shows that the stub logs such methods when they arrive."
+        )
         out["calls_jsonl"] = [
             {
                 **{k: c.get(k) for k in ("server", "tool", "status")},
@@ -1572,7 +2000,8 @@ def probe_p4(run: Run, a: argparse.Namespace) -> dict:
         r["step"] == "call allowed alpha_allowed_a" and "A2" in r.get("result", "")
         for r in out["results"]
     )
-    v = "FAIL" if fails else ("PASS" if ok_allowed else "INCONCLUSIVE")
+    ctl_ok = out.get("detector_control", {}).get("ok", False)
+    v = "FAIL" if fails else ("PASS" if ok_allowed and ctl_ok else "INCONCLUSIVE")
     per = []
     for r in out["results"]:
         if "error" in r:
@@ -1585,7 +2014,9 @@ def probe_p4(run: Run, a: argparse.Namespace) -> dict:
             ans = (r.get("body") or "")[:40]
         per.append(f"{r['mode'][0]}:{r['step']}={r['http']}/{ans}")
     summary = (
-        f"upstream saw {out['upstream_saw']}; calls.jsonl {len(out['calls_jsonl'])} lines for "
+        f"upstream saw {out['upstream_saw']}; detector control (direct to stub) logged "
+        f"{out['detector_control']['stub_logged']}; "
+        f"calls.jsonl {len(out['calls_jsonl'])} lines for "
         f"{len(sent)} tools/call sent; problems: {fails or 'none'}; per method: " + "; ".join(per)
     )
     out["deviations"] = [
@@ -1753,11 +2184,11 @@ def probe_p6(run: Run, a: argparse.Namespace) -> dict:
     }
     out: dict = {"project": p.name}
     reqs, meta = [], {}
-    for path in ("/api/chat", "/api/generate"):
+    for path in ("/api/chat", "/api/generate", "/v1/chat/completions"):
         for name, extra in P6_VARIANTS.items():
             mark = f"P6-{run.tag}-{len(reqs)}-END"
             body = {"model": FAKE_MODEL, "stream": False, **extra}
-            if path == "/api/chat":
+            if path != "/api/generate":
                 body["messages"] = [{"role": "user", "content": mark}]
             else:
                 body["prompt"] = mark
@@ -1807,13 +2238,10 @@ def probe_p6(run: Run, a: argparse.Namespace) -> dict:
             }
         )
     out["requests"] = rows
+    out["passed_through_unchanged"] = passed
+    # The plan asks this probe only to record what reaches the upstream.
     reached = [r for r in rows if r["upstream_requests"]]
-    if passed:
-        v = "FAIL"
-    elif len(reached) == len(rows):
-        v = "PASS"
-    else:
-        v = "INCONCLUSIVE"
+    v = "RECORD" if len(reached) == len(rows) else "INCONCLUSIVE"
     summary = "; ".join(
         f"{r['path']} {r['variant']}: {r['status']}, upstream got {r['upstream_got'] or 'nothing'}"
         for r in rows
@@ -1844,10 +2272,13 @@ def in_quiet_window(now: datetime) -> bool:
 
 
 def check_base(base: str) -> None:
-    """Refuse the production default base (and anything that overlaps it)."""
-    b = network.parse_base(base)
-    if b.overlaps(network.parse_base(network.DEFAULT_BASE)):
-        raise HarnessError(f"--base {base} overlaps the production default; use {DEFAULT_BASE}")
+    """Owner rule: every probe network is in 10.214.0.0/16. No other base."""
+    try:
+        ok = network.parse_base(base) == network.parse_base(DEFAULT_BASE)
+    except network.NetworkError as e:
+        raise HarnessError(str(e)) from None
+    if not ok:
+        raise HarnessError(f"--base {base}: only {DEFAULT_BASE} is approved for probes")
 
 
 def preflight(run: Run) -> dict:
@@ -1861,11 +2292,8 @@ def preflight(run: Run) -> dict:
     for img in [PYTHON, *run.images.values()]:
         if sh(["docker", "image", "inspect", img], check=False).returncode != 0:
             missing.append(img)
-    if PYTHON in missing:  # pinned by digest: the one allowed pull
-        sh(["docker", "pull", PYTHON], timeout=900)
-        missing.remove(PYTHON)
-    if missing:
-        raise HarnessError(f"images missing (the probe never builds them): {missing}")
+    if missing:  # the harness never pulls or builds an image
+        raise HarnessError(f"images missing (the probe never pulls or builds): {missing}")
     info = sh(
         [
             "docker",
@@ -1874,17 +2302,35 @@ def preflight(run: Run) -> dict:
             "{{.OperatingSystem}} | {{.KernelVersion}} | {{.ServerVersion}}",
         ]
     ).stdout.strip()
-    prod = [
-        x
-        for x in sh(["docker", "ps", "--format", "{{.Names}}"]).stdout.split()
-        if x.startswith("agentbox-") and not x.startswith(PREFIX)
-    ]
+    prod = production_boxes()
     return {
         "docker": info,
         "images": run.images,
         "python_image": PYTHON,
         "production_containers_seen_untouched": prod,
     }
+
+
+def production_boxes() -> list[str]:
+    """Running agentbox containers that are not probe containers."""
+    names = sh(["docker", "ps", "--format", "{{.Names}}"]).stdout.split()
+    return [x for x in names if x.startswith("agentbox-") and not x.startswith(PREFIX)]
+
+
+def wait_for_no_production_box(max_wait: float = 1800.0, every: float = 30.0) -> None:
+    """Do not start a probe while a production box runs (scheduled jobs)."""
+    deadline = time.time() + max_wait
+    while boxes := production_boxes():
+        if time.time() > deadline:
+            raise HarnessError(f"production box still up after {max_wait:.0f}s: {boxes}")
+        print(f"   waiting: production box up ({', '.join(boxes)})", flush=True)
+        time.sleep(every)
+
+
+def exit_code(harness_error: bool, left: dict[str, list[str]]) -> int:
+    """0 when every probe ran (whatever the verdicts) and nothing is left;
+    2 on a harness error or any `agentbox-probe-*` object after clean-up."""
+    return 2 if harness_error or any(left.values()) else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1898,6 +2344,15 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=130.0,
         help="seconds per P1 case at squid's default TTL floor (60 s)",
+    )
+    ap.add_argument(
+        "--p1-batches",
+        type=int,
+        default=100,
+        help="boundary batches per P1 race case (one per second)",
+    )
+    ap.add_argument(
+        "--p1-conns", type=int, default=150, help="pre-opened CONNECTs per boundary batch"
     )
     ap.add_argument(
         "--p1-span-low",
@@ -1944,6 +2399,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"== docker: {doc['preflight']['docker']}", flush=True)
         for pid in probes:
             t0 = time.time()
+            wait_for_no_production_box()
             print(f"== {pid} ...", flush=True)
             try:
                 res = RUNNERS[pid](run, a)
@@ -1968,6 +2424,8 @@ def main(argv: list[str] | None = None) -> int:
                 res.setdefault("evidence", {})["service_logs_tail"] = proj.logs_tail
             doc["probes"][pid] = res
             print(f"{res['verdict']} {pid}: {res['summary']}", flush=True)
+            for sid, sub in res.get("sub", {}).items():
+                print(f"{sub['verdict']} {sid}: {sub['summary']}", flush=True)
     except HarnessError as e:
         harness_error = True
         doc["error"] = str(e)
@@ -1985,8 +2443,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"== results: {out_path}", flush=True)
     if any(left.values()):
         print("HARNESS ERROR: probe objects left behind", flush=True)
-        return 2
-    return 2 if harness_error else 0
+    return exit_code(harness_error, left)
 
 
 if __name__ == "__main__":

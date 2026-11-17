@@ -309,3 +309,17 @@ def test_update_scratch_doctor_never_runs_the_host_checks(tmp_path, monkeypatch)
     monkeypatch.setattr(doctor, "full", lambda b, scratch=False: [doctor.Result("PASS", "1")])
     failed: list[str] = []
     assert cli.scratch_doctor(failed) is True and failed == []
+
+
+def test_doctor_full_has_no_host_level_check(monkeypatch):
+    """The real doctor.full (what scratch_doctor runs) never calls 22 or 23."""
+
+    def boom():
+        raise AssertionError("a host-level check ran inside doctor.full")
+
+    monkeypatch.setattr(doctor, "check_22", boom)
+    monkeypatch.setattr(doctor, "check_23", boom)
+    monkeypatch.setattr(doctor, "_full", lambda b: [doctor.Result("PASS", "1")])
+    for scratch in (False, True):
+        res = doctor.full(object(), scratch=scratch)
+        assert [r.check for r in res] == ["1"]

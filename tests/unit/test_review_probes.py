@@ -122,7 +122,13 @@ def test_dns_stub_serves_over_udp(tmp_path):
         port = s.getsockname()[1]
     log = tmp_path / "dns.jsonl"
     a = argparse.Namespace(
-        host="127.0.0.1", port=port, zone=ZONE, public=PUB, private=PRIV, log=str(log)
+        host="127.0.0.1",
+        port=port,
+        zone=ZONE,
+        public=PUB,
+        private=PRIV,
+        refuse="203.0.113.12",
+        log=str(log),
     )
     threading.Thread(target=ps.serve_dns, args=(a,), daemon=True).start()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
@@ -153,6 +159,7 @@ def test_parse_access_line():
     x = rp.parse_access_line(LINE)
     assert x == {
         "t": 1794934849.755,
+        "elapsed_ms": 12,
         "client": "10.214.1.10",
         "code": "TCP_TUNNEL",
         "status": "200",
@@ -558,3 +565,207 @@ def test_project_up_refuses_collision_with_existing_network(project, monkeypatch
     with pytest.raises(rp.network.NetworkError):
         project.up(doc_for(project, nets))
     assert project.calls == []
+
+
+# ---------------------------------------------------------------- round 3
+
+
+def bnd_batch(bt: int, st: dict) -> dict:
+    return {"boundary": bt, "status": st, "first_ms": -7, "last_ms": 0}
+
+
+def test_p1_boundary_eval_public_to_private_needs_public_before():
+    name = "alt-bnd-t." + ZONE
+    dns = [
+        {"t": 100.001, "qname": name, "qtype": "A", "kind": "private"},  # first: no answer before
+        {"t": 101.001, "qname": name, "qtype": "A", "kind": "private"},  # before: private
+        {"t": 102.001, "qname": name, "qtype": "A", "kind": "public"},
+        {"t": 103.001, "qname": name, "qtype": "A", "kind": "private"},  # before: public
+    ]
+    mixed = {"200": 70, "403": 80}
+    batches = [bnd_batch(b, mixed) for b in (100, 101, 102, 103)]
+    ev = rp.p1_boundary_eval(batches, dns, name, ("private",))
+    assert [r["answer_before"] for r in ev["rows"]] == [None, "private", "private", "public"]
+    assert [r["public_to_private_mixed"] for r in ev["rows"]] == [False, False, False, True]
+    assert ev["mixed_batches"] == 4 and ev["public_to_private_mixed"] == 1
+
+
+def test_p1_boundary_eval_mixed_needs_403_and_another_status():
+    name = "alt-bnd-t." + ZONE
+    dns = [
+        {"t": 99.5, "qname": name, "qtype": "A", "kind": "public"},
+        {"t": 100.001, "qname": name, "qtype": "A", "kind": "private"},
+        {"t": 101.001, "qname": name, "qtype": "A", "kind": "public"},
+        {"t": 102.001, "qname": name, "qtype": "A", "kind": "private"},
+        {"t": 103.001, "qname": name, "qtype": "A", "kind": "public"},
+        {"t": 104.001, "qname": name, "qtype": "A", "kind": "private"},
+    ]
+    batches = [
+        bnd_batch(100, {"200": 150}),  # 200 only
+        bnd_batch(102, {"403": 150}),  # 403 only
+        bnd_batch(104, {"200": 1, "403": 149}),
+    ]
+    ev = rp.p1_boundary_eval(batches, dns, name, ("private",))
+    assert [r["mixed"] for r in ev["rows"]] == [False, False, True]
+    assert [r["public_to_private_mixed"] for r in ev["rows"]] == [False, False, True]
+    assert ev["public_to_private_mixed"] == 1
+
+
+def test_p1_boundary_eval_retry_kinds_and_squid_log_sides():
+    name = "refuse-rty0-t." + ZONE
+    dns = [
+        {"t": 99.5, "qname": name, "qtype": "A", "kind": "refuse"},
+        {"t": 100.002, "qname": name, "qtype": "A", "kind": "private"},
+    ]
+    acc = [
+        {"t": 99.996, "elapsed_ms": 0, "code": "TCP_TUNNEL", "server": rp.REFUSE_IP},
+        {"t": 100.003, "elapsed_ms": 5, "code": "TCP_DENIED", "server": "-"},  # began 99.998
+        {"t": 100.004, "elapsed_ms": 1, "code": "TCP_DENIED", "server": "-"},
+        {"t": 100.7, "elapsed_ms": 0, "code": "TCP_DENIED", "server": "-"},  # next batch's window
+    ]
+    batches = [bnd_batch(100, {"503": 40, "403": 110})]
+    ev = rp.p1_boundary_eval(batches, dns, name, ("private",), ("refuse",), acc=acc)
+    row = ev["rows"][0]
+    assert row["mixed"] and row["public_to_private_mixed"]
+    assert row["squid_log"] == {
+        "lines": 3,
+        "first_ms": -4,
+        "last_ms": 4,
+        "before_boundary": 1,
+        "after_boundary": 2,
+        "denied_before": 0,
+        "denied_after": 2,
+        "started_before": 2,
+        "started_after": 1,
+    }
+    assert ev["batches_started_both_sides_of_boundary"] == 1
+
+
+def test_p1_overall_retry_needs_expiries_and_counts_no_extra_pass_rule():
+    ok = {"refuse-rty0": {"expiries": 60}}
+    assert overall(retry=ok)[0] == "PASS"
+    v, why = overall(retry={"refuse-rty0": {"expiries": 12}})
+    assert v == "INCONCLUSIVE" and any("retry" in x for x in why)
+
+
+def test_zone_refuse_kinds():
+    z = ps.Zone(ZONE, PUB, PRIV, refuse="203.0.113.12")
+    r1, k1 = ask(z, "refuse-x." + ZONE, ps.TYPE_A)
+    r2, k2 = ask(z, "refuse-x." + ZONE, ps.TYPE_A)
+    assert (k1, addrs(r1), k2, addrs(r2)) == ("refuse", ["203.0.113.12"], "private", [PRIV])
+    r1, k1 = ask(z, "refuse2-x." + ZONE, ps.TYPE_A)
+    r2, k2 = ask(z, "refuse2-x." + ZONE, ps.TYPE_A)
+    assert (k1, addrs(r1)) == ("refuse+public", ["203.0.113.12", PUB])
+    assert (k2, addrs(r2)) == ("private", [PRIV])
+
+
+def test_p1_retry_trace_counts():
+    n = "refuse-dbgrty2-t." + ZONE
+    log = "\n".join(
+        [
+            f"x| 14,3| ipcache.cc(733) ipcache_gethostbyname: '{n}', flags=1",
+            f"x| 14,5| ipcache.cc(671) ipcache_nbgethostbyname_: MISS for '{n}'",
+            f"x| 14,4| ipcache.cc(658) ipcache_nbgethostbyname_: HIT for '{n}'",
+            "x| 17,3| FwdState.cc(1) retryOrBail: re-forwarding (2 tries)",
+            "x| 5,5| ConnOpener.cc(1) doConnect: local=x remote=y: * - try again",
+            "x| 5,5| ConnOpener.cc(1) start: local=x remote=y",
+            "x| 33,1| unrelated",
+        ]
+    )
+    t = rp.p1_retry_trace(log, n)
+    assert t["ipcache_gethostbyname"] == 1 and t["ipcache_misses"] == 1 and t["ipcache_hits"] == 1
+    assert t["retry_line_count"] == 2 and t["conn_lines"] == 3
+
+
+# -- schedule guard
+
+
+def write_plist(d: Path, label: str, **kw) -> None:
+    import plistlib
+
+    d.mkdir(exist_ok=True)
+    with open(d / f"{label}.plist", "wb") as f:
+        plistlib.dump({"Label": label, **kw}, f)
+
+
+def ns(**kw):
+    import argparse
+
+    base = {"p1_span": 130.0, "p1_span_low": 40.0, "p1_batches": 100, "p1_retry_batches": 60}
+    return argparse.Namespace(**{**base, **kw})
+
+
+def test_schedule_guard_refuses_a_fire_inside_the_run(tmp_path):
+    write_plist(tmp_path, "com.agentbox.box.job", StartCalendarInterval={"Hour": 19, "Minute": 0})
+    now = datetime(2026, 11, 17, 18, 50)
+    with pytest.raises(rp.HarnessError, match=r"com\.agentbox\.box\.job at 2026-11-17 19:00"):
+        rp.check_schedule(tmp_path, 600, now)  # 18:50 + 10 min + 5 min margin
+
+
+def test_schedule_guard_allows_a_run_that_ends_before_the_fire(tmp_path):
+    write_plist(tmp_path, "com.agentbox.box.job", StartCalendarInterval={"Hour": 19, "Minute": 0})
+    r = rp.check_schedule(tmp_path, 60, datetime(2026, 11, 17, 18, 50))
+    assert r["until"] == "2026-11-17T18:56" and r["interval_jobs"] == []
+
+
+def test_schedule_guard_weekday_list_and_interval_warning(tmp_path):
+    cal = [{"Hour": 7, "Minute": 15, "Weekday": d} for d in (1, 2, 3, 4, 5)]
+    write_plist(tmp_path, "com.agentbox.b.brief", StartCalendarInterval=cal)
+    write_plist(tmp_path, "com.agentbox.o.inbox", StartInterval=14400)
+    write_plist(tmp_path, "com.other.thing", StartCalendarInterval={"Minute": 0})  # not ours
+    # 2026-11-22 is a Sunday: no fire; 2026-11-23 is a Monday: fire.
+    r = rp.check_schedule(tmp_path, 600, datetime(2026, 11, 22, 7, 0))
+    assert r["interval_jobs"] == ["com.agentbox.o.inbox (every 14400s)"]
+    with pytest.raises(rp.HarnessError, match="com.agentbox.b.brief at 2026-11-23 07:15"):
+        rp.check_schedule(tmp_path, 600, datetime(2026, 11, 23, 7, 0))
+
+
+def test_schedule_guard_sunday_as_7_and_wildcards():
+    assert rp.calendar_match({"Weekday": 7, "Hour": 3}, datetime(2026, 11, 22, 3, 59))
+    assert rp.calendar_match({"Weekday": 0}, datetime(2026, 11, 22, 12, 1))
+    assert not rp.calendar_match({"Weekday": 1}, datetime(2026, 11, 22, 12, 1))
+    assert rp.calendar_match({"Minute": 30}, datetime(2026, 11, 22, 4, 30))
+    assert not rp.calendar_match({"Day": 1, "Month": 12}, datetime(2026, 11, 1, 0, 0))
+
+
+def test_schedule_guard_errors(tmp_path):
+    with pytest.raises(rp.HarnessError, match="--ignore-schedule"):
+        rp.check_schedule(tmp_path / "missing", 60, datetime(2026, 11, 17, 12, 0))
+    (tmp_path / "com.agentbox.bad.plist").write_bytes(b"not a plist")
+    with pytest.raises(rp.HarnessError, match="cannot read"):
+        rp.check_schedule(tmp_path, 60, datetime(2026, 11, 17, 12, 0))
+
+
+def test_expected_seconds_counts_p1_cases():
+    a = ns()
+    assert rp.expected_seconds(["P2"], a) == rp.PROBE_SECONDS["P2"]
+    full = rp.expected_seconds(list(rp.PROBES), a)
+    assert full > rp.expected_seconds(list(rp.PROBES), ns(p1_retry_batches=10)) > 1200
+
+
+def test_main_refuses_when_schedule_fires(tmp_path, monkeypatch, capsys):
+    write_plist(tmp_path, "com.agentbox.all.minutes", StartCalendarInterval={})  # every minute
+    monkeypatch.setattr(rp, "Run", lambda base: (_ for _ in ()).throw(AssertionError("ran")))
+    code = rp.main(["--probe", "P2", "--launchagents-dir", str(tmp_path)])
+    assert code == 2 and "com.agentbox.all.minutes" in capsys.readouterr().out
+
+
+# -- production box wait
+
+
+def test_wait_for_no_production_box_waits_until_gone(monkeypatch):
+    seen = [["agentbox-news-agent-1"], ["agentbox-news-agent-1"], []]
+    sleeps = []
+    monkeypatch.setattr(rp, "production_boxes", lambda: seen.pop(0))
+    monkeypatch.setattr(rp.time, "sleep", lambda s: sleeps.append(s))
+    rp.wait_for_no_production_box(max_wait=600, every=30)
+    assert sleeps == [30, 30] and seen == []
+
+
+def test_wait_for_no_production_box_gives_up(monkeypatch):
+    clock = iter(range(0, 10000, 100))
+    monkeypatch.setattr(rp, "production_boxes", lambda: ["agentbox-news-agent-1"])
+    monkeypatch.setattr(rp.time, "sleep", lambda s: None)
+    monkeypatch.setattr(rp.time, "time", lambda: next(clock))
+    with pytest.raises(rp.HarnessError, match="still up"):
+        rp.wait_for_no_production_box(max_wait=300, every=30)

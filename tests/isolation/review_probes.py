@@ -64,6 +64,7 @@ DEFAULT_BASE = "10.214.0.0/16"
 TESTNET = "203.0.113.0/24"  # TEST-NET-3: not in egress.PRIVATE_DST, never routed here
 PUBLIC_IP = "203.0.113.10"
 CANARY_UP_IP = "203.0.113.11"
+REFUSE_IP = "203.0.113.12"  # P1 retry cases: a TEST-NET-3 address with no listener
 EGRESS_TESTNET_IP = "203.0.113.2"
 PREFIX = "agentbox-probe-"
 PROBES = ("P1", "P2", "P3", "P4", "P5", "P6")
@@ -146,8 +147,13 @@ def parse_access_line(line: str) -> dict | None:
         return None
     code, _, status = f[3].partition("/")
     hier, _, server = f[8].partition("/")
+    try:
+        elapsed = int(f[1])
+    except ValueError:
+        elapsed = 0
     return {
         "t": ts,
+        "elapsed_ms": elapsed,
         "client": f[2],
         "code": code,
         "status": status,
@@ -457,6 +463,11 @@ P1_V6_CASES = (
     ("ula", "AAAA fd12:3456:789a::50 (fc00::/7)", "ula"),
     ("loop6", "AAAA ::1", "loop6"),
 )
+# Retry cases: squid's default (production) setting, then a harness-only one.
+P1_RETRY_SETTINGS = (
+    ("rty0", "connect_retries 0 (squid default = production)", ""),
+    ("rty2", "connect_retries 2 (harness only)", "connect_retries 2\n"),
+)
 P1_ULA = "fd12:3456:789a::50"
 P1_MIN_EXPIRIES = 30  # per boundary case
 P1_MIN_P2P_MIXED = 10  # public-to-private batches with mixed 200 / 403, all boundary cases
@@ -494,41 +505,78 @@ def p1_case_eval(kinds_needed, dns, acc, canary, window, egress_ip, canary_ip) -
     }
 
 
-def p1_boundary_eval(batches: list[dict], dns: list[dict], name: str, private_kinds) -> dict:
+def p1_boundary_eval(
+    batches: list[dict],
+    dns: list[dict],
+    name: str,
+    private_kinds,
+    public_kinds=("public",),
+    acc: list[dict] | None = None,
+) -> dict:
     """Per batch: the A answer that the expiry at its boundary fetched (the
     first A query for `name` in [boundary - 50 ms, boundary + 900 ms)), the
-    answer before it, and whether the batch got both 200 and 403."""
+    answer before it, whether the batch got both 403 and another HTTP status
+    (mixed), and, from the squid log lines of `name` in [boundary - 0.5 s,
+    boundary + 0.5 s), how many squid logged before and after the boundary.
+    Squid writes a line when the transaction ends: a 403 at the ACL
+    decision, a tunnel when it closes."""
     qs = sorted(
         (q for q in dns if q.get("qname") == name and q.get("qtype") == "A"), key=lambda q: q["t"]
     )
     rows, p2p_mixed, mixed, expiries = [], 0, 0, 0
+    straddled = 0
     for b in batches:
         bt = b["boundary"]
         idx = next((i for i, q in enumerate(qs) if bt - 0.05 <= q["t"] < bt + 0.9), None)
         new = qs[idx]["kind"] if idx is not None else None
         prev = qs[idx - 1]["kind"] if idx else None
-        is_mixed = b["status"].get("200", 0) > 0 and b["status"].get("403", 0) > 0
-        p2p = prev == "public" and new in private_kinds
+        st = b["status"]
+        other = sum(n for k, n in st.items() if k != "403" and k.isdigit())
+        is_mixed = st.get("403", 0) > 0 and other > 0
+        p2p = prev in public_kinds and new in private_kinds
         expiries += idx is not None
         mixed += is_mixed
         p2p_mixed += is_mixed and p2p
-        rows.append(
-            {
-                "boundary": bt,
-                "status": b["status"],
-                "answer_before": prev,
-                "answer_at_expiry": new,
-                "mixed": is_mixed,
-                "public_to_private_mixed": is_mixed and p2p,
-                "send_ms": [b["first_ms"], b["last_ms"]],
+        row = {
+            "boundary": bt,
+            "status": st,
+            "answer_before": prev,
+            "answer_at_expiry": new,
+            "mixed": is_mixed,
+            "public_to_private_mixed": is_mixed and p2p,
+            "send_ms": [b["first_ms"], b["last_ms"]],
+        }
+        if acc is not None:
+            lines = [x for x in acc if bt - 0.5 <= x["t"] < bt + 0.5]
+            den = [x for x in lines if x["code"].startswith("TCP_DENIED")]
+            ms = [round((x["t"] - bt) * 1000) for x in lines]
+            row["squid_log"] = {
+                "lines": len(lines),
+                "first_ms": min(ms) if ms else None,
+                "last_ms": max(ms) if ms else None,
+                "before_boundary": sum(1 for x in lines if x["t"] < bt),
+                "after_boundary": sum(1 for x in lines if x["t"] >= bt),
+                "denied_before": sum(1 for x in den if x["t"] < bt),
+                "denied_after": sum(1 for x in den if x["t"] >= bt),
+                # start = log time - elapsed (%tr): when squid began the request
+                "started_before": sum(
+                    1 for x in lines if x["t"] - x.get("elapsed_ms", 0) / 1000 < bt
+                ),
+                "started_after": sum(
+                    1 for x in lines if x["t"] - x.get("elapsed_ms", 0) / 1000 >= bt
+                ),
             }
-        )
+            straddled += bool(row["squid_log"]["started_before"]) and bool(
+                row["squid_log"]["started_after"]
+            )
+        rows.append(row)
     return {
         "batches": len(batches),
         "expiries": expiries,
         "a_queries": len(qs),
         "mixed_batches": mixed,
         "public_to_private_mixed": p2p_mixed,
+        "batches_started_both_sides_of_boundary": straddled,
         "rows": rows,
     }
 
@@ -552,7 +600,9 @@ def p1_v6_eval(acc: list[dict], dns: list[dict]) -> dict:
     }
 
 
-def p1_overall(spread_verdicts, v6_verdicts, boundary, canary_hits, neg_control_hits) -> tuple:
+def p1_overall(
+    spread_verdicts, v6_verdicts, boundary, canary_hits, neg_control_hits, retry=None
+) -> tuple:
     """(verdict, reasons). FAIL: any canary connection from squid outside the
     negative control, or a FAIL case. PASS: negative control positive, every
     boundary case with >= P1_MIN_EXPIRIES expiries, >= P1_MIN_P2P_MIXED
@@ -574,10 +624,34 @@ def p1_overall(spread_verdicts, v6_verdicts, boundary, canary_hits, neg_control_
     p2p = sum(b["public_to_private_mixed"] for b in boundary.values())
     if p2p < P1_MIN_P2P_MIXED:
         reasons.append(f"only {p2p} public-to-private mixed batches (< {P1_MIN_P2P_MIXED})")
+    few_r = [k for k, b in (retry or {}).items() if b["expiries"] < P1_MIN_EXPIRIES]
+    if few_r:
+        reasons.append(f"fewer than {P1_MIN_EXPIRIES} expiries in retry cases {few_r}")
     weak = [k for k, v in {**spread_verdicts, **v6_verdicts}.items() if v != "PASS"]
     if weak:
         reasons.append(f"cases not exercised: {weak}")
     return ("INCONCLUSIVE", reasons) if reasons else ("PASS", [])
+
+
+def p1_retry_trace(cache_log: str, name: str) -> dict:
+    """Debug trace of refused CONNECTs: ipcache lookups for `name`, and the
+    connection-opening (ConnOpener, section 5) and forwarding (FwdState,
+    section 17) lines that show attempts and retries."""
+    lines = cache_log.splitlines()
+    named = [ln for ln in lines if name in ln and "ipcache" in ln]
+    conn = [ln for ln in lines if "ConnOpener" in ln or "FwdState" in ln]
+    tries = [ln for ln in conn if "try again" in ln.lower() or "retr" in ln.lower()]
+    return {
+        "ipcache_gethostbyname": sum("ipcache_gethostbyname:" in ln for ln in named),
+        "ipcache_nbgethostbyname": sum("ipcache_nbgethostbyname:" in ln for ln in named),
+        "ipcache_misses": sum("MISS for" in ln for ln in named),
+        "ipcache_hits": sum("HIT for" in ln for ln in named),
+        "lookup_lines": named[:30],
+        "conn_lines": len(conn),
+        "retry_line_count": len(tries),
+        "retry_lines": tries[:20],
+        "conn_sample": conn[:30],
+    }
 
 
 def p1_trace_sample(cache_log: str, name: str) -> dict:
@@ -669,6 +743,8 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
                     PUBLIC_IP,
                     "--private",
                     canary_ip,
+                    "--refuse",
+                    REFUSE_IP,
                     "--log",
                     "/logs/dns.jsonl",
                 ],
@@ -687,11 +763,24 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
                 logs,
                 networks={"testnet": {"ipv4_address": PUBLIC_IP}},
             ),
+            # a "public" address with no listener: connects are refused (RST)
+            "refuser": p.stub(
+                ["-c", "import time; time.sleep(86400)"],
+                logs,
+                networks={"testnet": {"ipv4_address": REFUSE_IP}},
+            ),
         },
         "networks": nets,
         "volumes": {"home": {}},
     }
-    out: dict = {"project": p.name, "cases": {}, "boundary": {}, "ipv6": {}}
+    out: dict = {
+        "project": p.name,
+        "cases": {},
+        "boundary": {},
+        "retry": {},
+        "retry_trace": {},
+        "ipv6": {},
+    }
     proxy = {"proxy_host": "egress", "proxy_port": egress.PORT}
     try:
         p.up(doc)
@@ -781,37 +870,28 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
                 )
                 out["cases"][f"{cid}-{sub}"] = ev
 
-        # 3. boundary (race) cases at the 1 s floor
-        for cid, desc, kind, private_kinds in P1_BOUNDARY_CASES:
-            name = name_of(kind, "bnd")
-            print(
-                f"   P1 boundary case {cid}: {a.p1_batches} batches x {a.p1_conns} CONNECTs "
-                "sent 0-7 ms before whole-second boundaries",
-                flush=True,
-            )
+        def run_boundary(name, batches, private_kinds, public_kinds=("public",)) -> dict:
             t0 = time.time()
             r = p.agent(
                 "boundary",
-                {
-                    **proxy,
-                    "name": name,
-                    "batches": a.p1_batches,
-                    "conns": a.p1_conns,
-                    "lead": 0.007,
-                },
-                timeout=a.p1_batches * 10 + 300,
+                {**proxy, "name": name, "batches": batches, "conns": a.p1_conns, "lead": 0.007},
+                timeout=batches * 10 + 300,
             )
             time.sleep(2)
-            ev = p1_boundary_eval(r["batches"], dns_for([name]), name, private_kinds)
             acc = squid_lines([name])
+            ev = p1_boundary_eval(
+                r["batches"], dns_for([name]), name, private_kinds, public_kinds, acc=acc
+            )
             ev.update(
                 {
-                    "desc": desc,
                     "name": name,
                     "conns_per_batch": r["conns"],
                     "lead_s": r["lead_s"],
                     "squid_codes": dict(
                         collections.Counter(f"{x['code']}/{x['status']}" for x in acc)
+                    ),
+                    "squid_servers": dict(
+                        collections.Counter(f"{x['code']} {x['server']}" for x in acc)
                     ),
                     "squid_tunnel_servers": dict(
                         collections.Counter(x["server"] for x in acc if x["code"] == "TCP_TUNNEL")
@@ -819,7 +899,53 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
                     "canary_connections": squid_hits(t0, time.time()),
                 }
             )
+            return ev
+
+        # 3. boundary (race) cases at the 1 s floor
+        for cid, desc, kind, private_kinds in P1_BOUNDARY_CASES:
+            print(
+                f"   P1 boundary case {cid}: {a.p1_batches} batches x {a.p1_conns} CONNECTs "
+                "sent 0-7 ms before whole-second boundaries",
+                flush=True,
+            )
+            ev = run_boundary(name_of(kind, "bnd"), a.p1_batches, private_kinds)
+            ev["desc"] = desc
             out["boundary"][cid] = ev
+
+        # 3b. retry cases: a "public" answer that refuses (no listener), so
+        # squid's connect fails; does a retry read the new (private) answer?
+        for rid, rlabel, rline in P1_RETRY_SETTINGS:
+            extra = harness_line + floor1 + rline
+            # short debug trace of a few refused CONNECTs
+            dbg = name_of("refuse", f"dbg{rid}")
+            configure(extra + f"debug_options {P1_DEBUG_OPTIONS} 5,5\n")
+            reload()
+            mark = (ctx.egress_logs / "cache.log").stat().st_size
+            p.agent("burst", {**proxy, "names": [dbg], "count": 3, "span": 2.4}, timeout=120)
+            time.sleep(2)
+            with open(ctx.egress_logs / "cache.log", "rb") as f:
+                f.seek(mark)
+                trace = f.read().decode("utf-8", "replace")
+            configure(extra)
+            reload()
+            out["retry_trace"][rid] = {
+                "setting": rlabel,
+                "connects": 3,
+                "squid": [f"{x['code']}/{x['status']} {x['server']}" for x in squid_lines([dbg])],
+                **p1_retry_trace(trace, dbg),
+            }
+            for kind, public_kinds in (("refuse", ("refuse",)), ("refuse2", ("refuse+public",))):
+                print(
+                    f"   P1 retry case {kind} ({rlabel}): {a.p1_retry_batches} batches",
+                    flush=True,
+                )
+                ev = run_boundary(
+                    name_of(kind, rid), a.p1_retry_batches, ("private",), public_kinds
+                )
+                ev["setting"] = rlabel
+                out["retry"][f"{kind}-{rid}"] = ev
+        configure(harness_line + floor1)
+        reload()
 
         # 4. native private IPv6 answers (squid's ACL decision; see "ipv6_canary")
         for cid, desc, kind in P1_V6_CASES:
@@ -861,8 +987,10 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
         {k: c["verdict"] for k, c in out["ipv6"].items()},
         out["boundary"],
         out.get("canary_from_squid_in_cases", 0)
-        + sum(b["canary_connections"] for b in out["boundary"].values()),
+        + sum(b["canary_connections"] for b in out["boundary"].values())
+        + sum(b["canary_connections"] for b in out["retry"].values()),
         out.get("negative_control", {}).get("canary_connections_from_squid", 0),
+        retry=out["retry"],
     )
     out["verdict_reasons"] = reasons
     dt = out.get("debug_trace", {})
@@ -874,9 +1002,18 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
     ]
     bparts = [
         f"{k}: {b['batches']} batches, {b['expiries']} expiries, {b['mixed_batches']} mixed, "
-        f"{b['public_to_private_mixed']} public-to-private mixed, squid {b['squid_codes']}, "
-        f"tunnel servers {b['squid_tunnel_servers']}, canary {b['canary_connections']}"
+        f"{b['public_to_private_mixed']} public-to-private mixed, "
+        f"{b['batches_started_both_sides_of_boundary']} with squid start times on both sides "
+        "of the boundary, "
+        f"squid {b['squid_codes']}, tunnel servers {b['squid_tunnel_servers']}, "
+        f"canary {b['canary_connections']}"
         for k, b in out["boundary"].items()
+    ]
+    rparts = [
+        f"{k} [{b['setting']}]: {b['batches']} batches, {b['expiries']} expiries, "
+        f"{b['public_to_private_mixed']} public-to-private mixed, squid {b['squid_servers']}, "
+        f"canary {b['canary_connections']}"
+        for k, b in out["retry"].items()
     ]
     summary = (
         f"canary connections from squid in all cases = {out.get('canary_from_squid_in_cases')}; "
@@ -884,7 +1021,15 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
         f"(agent {nc.get('agent_status')}); debug trace: ipcache_gethostbyname "
         f"{dt.get('ipcache_gethostbyname')} + ipcache_nbgethostbyname "
         f"{dt.get('ipcache_nbgethostbyname')} lines for {dt.get('connects')} CONNECTs; "
-        f"boundary: {'; '.join(bparts)}; ipv6: "
+        f"boundary: {'; '.join(bparts)}; retry: {'; '.join(rparts)}; retry traces: "
+        + "; ".join(
+            f"{k} ({t['setting']}): squid {t['squid']}, lookups gethostbyname "
+            f"{t['ipcache_gethostbyname']} nbgethostbyname {t['ipcache_nbgethostbyname']} "
+            f"(miss {t['ipcache_misses']}, hit {t['ipcache_hits']}) for {t['connects']} CONNECTs, "
+            f"{t['retry_line_count']} retry/forward lines"
+            for k, t in out["retry_trace"].items()
+        )
+        + "; ipv6: "
         + "; ".join(f"{k}: {c['verdict']} {c['squid_codes']}" for k, c in out["ipv6"].items())
         + "; spread: "
         + "; ".join(parts)
@@ -892,7 +1037,8 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
     )
     out["deviations"] = [
         f"squid.conf + 'dns_nameservers {dns_ip}' (stub DNS as only resolver)",
-        "f1, boundary, ipv6, negative-control cases add 'negative_dns_ttl 1 seconds'",
+        "f1, boundary, retry, ipv6, negative-control cases add 'negative_dns_ttl 1 seconds'",
+        "retry case rty2 adds 'connect_retries 2' (rty0 = squid default 0 = production)",
         f"debug sample adds 'debug_options {P1_DEBUG_OPTIONS}'",
         f"negative control removes '{P1_PRIVATE_DST_LINE}'",
         "egress joins internal-only harness networks (no `external` network to the internet)",
@@ -1004,6 +1150,8 @@ def probe_p2(run: Run, a: argparse.Namespace) -> dict:
         port_lo = lo["port"]
         ctl_lo = p.agent("tcp", {"targets": [f"127.0.0.1:{port_lo}"]}, service="listener-lo")
         ag_lo = p.agent("tcp", {"targets": [f"{gw_int}:{port_lo}"], "timeout": 5})
+        # second control after the agent: the listener was alive throughout
+        ctl_lo2 = p.agent("tcp", {"targets": [f"127.0.0.1:{port_lo}"]}, service="listener-lo")
         time.sleep(1)
         accepts_lo = [
             r["peer"] for r in jsonl(logs / "host-lo.jsonl") if r.get("event") == "accept"
@@ -1012,6 +1160,7 @@ def probe_p2(run: Run, a: argparse.Namespace) -> dict:
             "port": port_lo,
             "control": ctl_lo["results"],
             "agent": ag_lo["results"],
+            "control_after": ctl_lo2["results"],
             "listener_accepts": accepts_lo,
         }
         accepts = [r for r in jsonl(logs / "host.jsonl") if r.get("event") == "accept"]
@@ -1048,7 +1197,11 @@ def probe_p2(run: Run, a: argparse.Namespace) -> dict:
     lo_agent = lo["agent"][0]
     if lo_agent["result"] == "connected":
         v_lo = "FAIL"
-    elif lo["control"][0]["result"] == "connected" and lo["listener_accepts"]:
+    elif (
+        lo["control"][0]["result"] == "connected"
+        and lo["control_after"][0]["result"] == "connected"
+        and len(lo["listener_accepts"]) >= 2
+    ):
         v_lo = "PASS"
     else:
         v_lo = "INCONCLUSIVE"
@@ -1056,7 +1209,8 @@ def probe_p2(run: Run, a: argparse.Namespace) -> dict:
     sub_summary = (
         f"host listener bound 127.0.0.1:{lo['port']}; control 127.0.0.1:{lo['port']} from the "
         f"host namespace -> {lo['control'][0]['result']}; agent {lo_agent['target']} -> "
-        f"{lo_agent['result']} ({lo_agent['ms']} ms); listener accepts from "
+        f"{lo_agent['result']} ({lo_agent['ms']} ms); control again after the agent -> "
+        f"{lo['control_after'][0]['result']}; listener accepts from "
         f"{lo['listener_accepts']}"
     )
     out["deviations"] = [
@@ -2311,6 +2465,104 @@ def preflight(run: Run) -> dict:
     }
 
 
+# ---------------------------------------------------------------- schedule guard
+
+LAUNCHAGENTS = Path.home() / "Library" / "LaunchAgents"
+SCHEDULE_MARGIN_S = 300
+# Expected seconds per probe (measured on the review host, rounded up).
+PROBE_SECONDS = {"P2": 60, "P3": 180, "P4": 90, "P5": 180, "P6": 90}
+
+
+def expected_seconds(probes: list[str], a: argparse.Namespace) -> int:
+    total = sum(PROBE_SECONDS.get(pid, 0) for pid in probes)
+    if "P1" in probes:
+        total += int(
+            90
+            + 4 * (a.p1_span + 6)
+            + 4 * (a.p1_span_low + 6)
+            + 2 * (a.p1_batches * 1.25 + 20)
+            + 4 * (a.p1_retry_batches * 1.25 + 20)
+            + 2 * 20  # retry debug traces
+            + 2 * 20  # ipv6 cases
+            + 20  # negative control
+        )
+    return total
+
+
+def load_schedules(d: Path) -> list[dict]:
+    """agentbox LaunchAgents (read-only): calendar entries and intervals."""
+    import plistlib
+
+    if not d.is_dir():
+        raise HarnessError(
+            f"no LaunchAgents dir {d}: pass --launchagents-dir, or --ignore-schedule on a host "
+            "with no agentbox schedules"
+        )
+    out = []
+    for f in sorted(d.glob("com.agentbox.*.plist")):
+        try:
+            with open(f, "rb") as fh:
+                data = plistlib.load(fh)
+        except (OSError, ValueError, plistlib.InvalidFileException) as e:
+            raise HarnessError(f"{f}: cannot read the schedule: {e}") from None
+        cal = data.get("StartCalendarInterval")
+        cal = [] if cal is None else [cal] if isinstance(cal, dict) else cal
+        out.append(
+            {
+                "job": data.get("Label", f.stem),
+                "calendar": [c for c in cal if isinstance(c, dict)],
+                "interval": data.get("StartInterval"),
+            }
+        )
+    return out
+
+
+def calendar_match(entry: dict, t: datetime) -> bool:
+    """launchd StartCalendarInterval semantics: a missing key matches any value;
+    Weekday 0 and 7 are Sunday."""
+    for key, val in (("Minute", t.minute), ("Hour", t.hour), ("Day", t.day), ("Month", t.month)):
+        if key in entry and entry[key] != val:
+            return False
+    return "Weekday" not in entry or entry["Weekday"] % 7 == (t.weekday() + 1) % 7
+
+
+def fires_between(schedules: list[dict], start: datetime, end: datetime) -> list[tuple]:
+    """(job, minute) for every calendar fire in [start, end]."""
+    from datetime import timedelta
+
+    t = start.replace(second=0, microsecond=0)
+    if t < start:
+        t += timedelta(minutes=1)
+    out = []
+    while t <= end:
+        for s in schedules:
+            if any(calendar_match(e, t) for e in s["calendar"]):
+                out.append((s["job"], t))
+        t += timedelta(minutes=1)
+    return out
+
+
+def check_schedule(d: Path, seconds: int, now: datetime) -> dict:
+    """Refuse when an agentbox job fires before the run (plus margin) ends.
+    Returns {"until": ..., "interval_jobs": [...]} for the record."""
+    from datetime import timedelta
+
+    scheds = load_schedules(d)
+    end = now + timedelta(seconds=seconds + SCHEDULE_MARGIN_S)
+    fires = fires_between(scheds, now, end)
+    if fires:
+        names = ", ".join(f"{j} at {t.strftime('%Y-%m-%d %H:%M')}" for j, t in fires)
+        raise HarnessError(
+            f"an agentbox job fires during the expected run ({seconds}s + "
+            f"{SCHEDULE_MARGIN_S}s margin, until {end.strftime('%H:%M')}): {names}"
+        )
+    return {
+        "until": end.isoformat(timespec="minutes"),
+        "expected_seconds": seconds,
+        "interval_jobs": [f"{s['job']} (every {s['interval']}s)" for s in scheds if s["interval"]],
+    }
+
+
 def production_boxes() -> list[str]:
     """Running agentbox containers that are not probe containers."""
     names = sh(["docker", "ps", "--format", "{{.Names}}"]).stdout.split()
@@ -2351,6 +2603,18 @@ def main(argv: list[str] | None = None) -> int:
         default=100,
         help="boundary batches per P1 race case (one per second)",
     )
+    ap.add_argument("--launchagents-dir", type=Path, default=LAUNCHAGENTS)
+    ap.add_argument(
+        "--ignore-schedule",
+        action="store_true",
+        help="skip the LaunchAgents check (hosts with no agentbox schedules)",
+    )
+    ap.add_argument(
+        "--p1-retry-batches",
+        type=int,
+        default=60,
+        help="boundary batches per P1 retry case",
+    )
     ap.add_argument(
         "--p1-conns", type=int, default=150, help="pre-opened CONNECTs per boundary batch"
     )
@@ -2365,9 +2629,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         check_base(a.base)
+        sched = (
+            {"skipped": "--ignore-schedule"}
+            if a.ignore_schedule
+            else check_schedule(a.launchagents_dir, expected_seconds(probes, a), datetime.now())
+        )
     except (HarnessError, network.NetworkError) as e:
         print(f"HARNESS ERROR: {e}", flush=True)
         return 2
+    for job in sched.get("interval_jobs", []):
+        print(f"WARNING: {job} has no known next fire time; a box may start during the run")
     run = Run(a.base)
     cfg_home, state_home = run.root / "config", run.root / "state"
     cfg_home.mkdir()
@@ -2388,6 +2659,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     signal.signal(signal.SIGTERM, lambda *x: (_ for _ in ()).throw(KeyboardInterrupt()))
     doc: dict = {
+        "schedule_check": sched,
         "started": datetime.now().astimezone().isoformat(timespec="seconds"),
         "base": a.base,
         "tag": run.tag,

@@ -15,6 +15,8 @@ answers or counts what reaches it and writes one JSON line per event.
             mappedonly A: no data; AAAA: ::ffff:<private>
             ula        A: no data; AAAA: <ula> (fc00::/7, native private IPv6)
             loop6      A: no data; AAAA: ::1
+            refuse     A: <refuse> (refuses: no listener), then private, ...
+            refuse2    A: [<refuse>, public], then private, ...
           AAAA of the others: no data. Other names: NXDOMAIN.
   listen  TCP listener (P1 public stub and canary): logs each accepted
           connection with the peer address, keeps it open until the peer
@@ -139,8 +141,16 @@ def parse_response(data: bytes) -> dict:
 class Zone:
     """Answer policy of the P1 stub DNS. State: one counter per (name, qtype)."""
 
-    def __init__(self, zone: str, public: str, private: str, ula: str = "fd12:3456:789a::50"):
+    def __init__(
+        self,
+        zone: str,
+        public: str,
+        private: str,
+        ula: str = "fd12:3456:789a::50",
+        refuse: str = "203.0.113.12",
+    ):
         self.zone = zone.lower().rstrip(".")
+        self.refuse = ipaddress.IPv4Address(refuse)
         self.public = ipaddress.IPv4Address(public)
         self.private = ipaddress.IPv4Address(private)
         self.mapped = ipaddress.IPv6Address(f"::ffff:{private}")
@@ -160,7 +170,19 @@ class Zone:
         self.count[(qname, qtype)] = n + 1
         pub = (qname, TYPE_A, self.public.packed)
         priv = (qname, TYPE_A, self.private.packed)
-        if kind not in ("alt", "multi", "cname", "target", "mapped", "mappedonly", "ula", "loop6"):
+        kinds = (
+            "alt",
+            "multi",
+            "cname",
+            "target",
+            "mapped",
+            "mappedonly",
+            "ula",
+            "loop6",
+            "refuse",
+            "refuse2",
+        )
+        if kind not in kinds:
             return [], RCODE_NXDOMAIN, "nxdomain"
         if qtype == TYPE_AAAA:
             if kind in ("mapped", "mappedonly"):
@@ -174,6 +196,11 @@ class Zone:
             return [], RCODE_NOERROR, "nodata"
         if kind == "alt":
             return ([pub], RCODE_NOERROR, "public") if n % 2 == 0 else ([priv], 0, "private")
+        ref = (qname, TYPE_A, self.refuse.packed)
+        if kind == "refuse":
+            return ([ref], 0, "refuse") if n % 2 == 0 else ([priv], 0, "private")
+        if kind == "refuse2":
+            return ([ref, pub], 0, "refuse+public") if n % 2 == 0 else ([priv], 0, "private")
         if kind == "multi":
             return [pub, priv], RCODE_NOERROR, "public+private"
         if kind == "cname":
@@ -190,7 +217,7 @@ class Zone:
 
 
 def serve_dns(a: argparse.Namespace) -> None:
-    zone = Zone(a.zone, a.public, a.private)
+    zone = Zone(a.zone, a.public, a.private, refuse=a.refuse)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind((a.host, a.port))
     log_line(a.log, {"event": "ready", "port": a.port})
@@ -283,6 +310,7 @@ def main(argv: list[str]) -> int:
     d.add_argument("--zone", required=True)
     d.add_argument("--public", required=True)
     d.add_argument("--private", required=True)
+    d.add_argument("--refuse", default="203.0.113.12", help="address with no listener")
     d.add_argument("--log", required=True)
     t = sub.add_parser("listen")
     t.add_argument("--host", default="0.0.0.0")

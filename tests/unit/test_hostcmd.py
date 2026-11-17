@@ -538,3 +538,12 @@ def test_profile_fifo_is_never_opened_and_a_swap_after_stat_does_not_block(w, mo
     t.start()
     t.join(10)  # layer 2: the open does not block; layer 3: fstat refuses
     assert got == ["is not a regular file"] and opened == [fifo]
+
+
+def test_missing_mount_root_under_a_symlinked_folder_is_compared_by_realpath(w):
+    """No inode to compare, so the text compare needs the realpath of the root."""
+    (w / "real").mkdir()
+    (w / "home" / "link").symlink_to(w / "real")
+    profile(w, "x", ("~/link/later", "rw"))  # `later` does not exist yet
+    assert hostcmd.rw_mounts().rw[0].ident is None
+    assert "rw mount of profile x (~/link/later)" in allp([str(w / "real" / "later" / "hook")])

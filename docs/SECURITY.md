@@ -175,13 +175,28 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
 - The CLI records each mount realpath. A changed realpath stops `up` until
   the user runs `--accept-mount-change`. A mount path that goes through a
   symlink inside another `rw` mount is always refused.
+- Prompt and command files. The host reads the file that you give to
+  `run`, `schedule add`, or `schedule edit`, and sends its bytes into the
+  box. When the file is in a `rw` mount, the agent can replace it with a
+  symlink to a host file (for example an SSH key), a FIFO, or a large file.
+  The CLI reads these files with one reader. The reader resolves the path
+  itself with folder descriptors, opens the file one time with
+  `O_NOFOLLOW | O_NONBLOCK`, and reads only a regular file of at most 1 MiB.
+  It hashes and sends the same bytes. When the path goes into a `rw` mount
+  of the profile, the file must be inside that mount. A symlink out of the
+  mount is refused, also into another mount of the same profile. A refusal
+  sends nothing and stores nothing. A file in a `rw` mount that passes the
+  rule gets a warning (residual risk 24).
 - Enforced in: `cli/agentbox/profile.py` (`check_mount_host`,
   `rw_deny_paths`, `code_mount_problem`), `cli/agentbox/mountstate.py`
   (`symlink_problems`, nested mounts),
-  `cli/agentbox/compose.py`.
+  `cli/agentbox/compose.py`, `cli/agentbox/srcfile.py` (prompt and command
+  files).
 - Proved by: doctor 10 (only declared mounts; `ro` refuses writes), unit
-  tests `tests/unit/` (symlink, `..`, trailing slash, descendant cases),
-  smoke P3.
+  tests `tests/unit/` (symlink, `..`, trailing slash, descendant cases;
+  prompt and command files: `test_review_prompt_files.py`,
+  `test_srcfile.py`), smoke P3. The prompt file reader runs on the host, so
+  it has no doctor check.
 
 ### T2: network
 
@@ -463,6 +478,16 @@ agentbox does not solve these risks. It documents them.
 23. **A copy of the webhook URL under another item.** Delivery compares store
     items, not values. If you store the same URL twice and declare the copy
     in a profile, the box gets it, and the box can post to your channel.
+24. **A prompt or command file in a `rw` mount.** The agent can change the
+    text of the file before your next `run`, `schedule add`, or `schedule
+    edit`. For example, it can add instructions to its own next prompt, or
+    change a command job's script. The CLI warns about such a file. The
+    reader keeps the file inside the mount, so the agent cannot make the
+    host read another file. A schedule keeps the copy that it took; `schedule
+    ls` warns when the source changes. The mount rule uses only the `rw`
+    mounts of the profile that you name: a file in a `rw` mount of another
+    profile counts as outside every mount. Keep prompt and command files
+    outside `rw` mounts.
 
 ## Supply chain
 

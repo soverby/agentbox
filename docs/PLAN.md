@@ -352,6 +352,67 @@ LLM (a data fetch) or that starts its own `claude -p` (a pipeline).
 - Sessions never start through a login shell (`bash -l`): Ubuntu's
   `~/.profile` would put `~/.local/bin` before system `PATH` entries.
 
+Prompt and command files (`run`, `schedule add`, `schedule edit`, and the job
+copy at a fire). The file can be in a `rw` mount, where the agent can replace
+it with a symlink, a FIFO, or a large file. One reader reads the file for all
+of these (`cli/agentbox/srcfile.py`):
+
+- Read once. The reader opens the file one time and reads it one time. The
+  CLI hashes these bytes, records the hash (`prompt_sha256`, `cmd_sha256`,
+  `source_sha256`), and sends or stores the same bytes. It never opens the
+  file again. A run sends the bytes on stdin from an unlinked temporary file
+  in its run folder.
+- Walk. The reader resolves the path itself, one name at a time, from `/`. A
+  relative path starts at the current folder. For each folder it holds an
+  open descriptor (`openat` with `O_DIRECTORY | O_NOFOLLOW`; on macOS also
+  `O_SEARCH`). It reads each symlink with `readlinkat` and follows the target
+  in the same walk, at most 40 symlinks. A `..` goes back to the folder that
+  the walk came from.
+- The file. `lstat` in its folder must show a regular file: a FIFO, device,
+  socket, or folder is refused before any open. Then one `open`
+  (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`) relative to the folder descriptor.
+  `fstat` of the descriptor must show a regular file with the same device and
+  inode as the `lstat`, and a size of at most `SOURCE_MAX` (1 MiB). The reader
+  reads at most `SOURCE_MAX` + 1 bytes and refuses a longer file.
+- Mount rule. The reader gets the device and inode of the root of each `rw`
+  mount of the profile. When the walk enters one of these roots (through the
+  path as written or through a symlink), the walk touches that mount. The
+  file must be inside every mount that the walk touched: each such root must
+  be in the folder chain of the file at the end of the walk. So a symlink
+  from a `rw` mount to a path outside that mount is refused, in the last name
+  or in a parent folder. A symlink into another mount of the same profile is
+  refused too: name that path directly. A `..` that leaves a touched mount is
+  refused.
+- Outside every `rw` mount the mount rule does not apply. A file outside all
+  mounts, a file in a `ro` mount, and the user's own symlinks to such files
+  work: the walk follows them. The file checks (regular file, size, read
+  permission) still apply.
+- No gap between check and open. Each step works on the folder descriptor
+  that the walk checked, not on a path. When the agent swaps a folder for a
+  symlink after the walk opened it, the walk keeps the old folder. When the
+  agent swaps the file, the `open` fails (`O_NOFOLLOW`) or the device and
+  inode differ, and the reader refuses. Limits: (1) the rule trusts the
+  kernel: the agent cannot move a folder from a `rw` mount to a place outside
+  it (it cannot name such a place, and a rename across a mount boundary
+  fails). (2) A hard link shares the inode of its target; the agent cannot
+  make a link to a file outside its mounts. (3) On Linux the folder open
+  needs read permission, so a folder that the user can search but not read
+  is refused. (4) Only the `rw` mounts of the profile that the command names
+  count. A file in a `rw` mount of another profile is outside every mount
+  for this rule.
+- A refusal is one line on stderr and exit 1: `cannot read prompt file <path>:
+  <reason>` (or `command file`). Nothing goes to the box and nothing is
+  stored.
+- A file in a `rw` mount that passes the rule gives a warning: the agent can
+  change its text. It is not refused, so jobs whose source is a plain file
+  in a `rw` mount keep working.
+- A fire reads the job copy in the state folder with the same reader. The
+  state folder is never in a mount (denylist), so only the file checks apply.
+  A job copy over `SOURCE_MAX` (possible only for a job added before this
+  rule) fails its fire with the same message; add the job again with a
+  smaller file.
+- The job copy drift check (§2.8, `schedule.read_source`) does not change.
+
 Profile file — what `agentbox init foo --mount ~/Projects/foo` writes:
 
 ```toml
@@ -794,9 +855,11 @@ third-party router.
   `message`). A row without `trigger` (older rows) counts as `"schedule"`.
   The variable is not in `PASS_ENV`, so a box or a user shell cannot set it
   for a scheduled fire.
-- `schedule add` and `schedule edit` store `source` in `job.json`: the
-  resolved absolute path of the `--prompt-file` or `--cmd-file` that they
-  copied, and `source_sha256`, the SHA-256 of the copied bytes. A job from
+- `schedule add` and `schedule edit` read the `--prompt-file` or
+  `--cmd-file` with the reader of §2.3 (Prompt and command files). They store
+  `source` in `job.json`: the resolved absolute path of the file that they
+  copied (the path that the reader walked to), and `source_sha256`, the
+  SHA-256 of the copied bytes. A job from
   before this change has no `source`. `schedule ls` warns when the source
   file is gone or its SHA-256 differs from the job file
   (`prompt.md`/`command.sh`): "job copy differs from <source>; run
@@ -1613,6 +1676,7 @@ P6; P7 needs P3.
 - h1: fire hook (`fire_command`, §2.7): a host command gets each fire's outcome as JSON on stdin, for external triage. Host-side, owner-configured, no box change, no new network path; agentbox adds no secret to the payload (`detail` and `message` are unscrubbed box output, §2.7).
 - p1: Python line and patch updates (§2.9, §2.1, §2.3): `PYTHON_LINE`, daily `update --python-patch` host job with Slack posts, uv coupling, `--python-line` with an offline lock check. After the 1.1.1 regression (3.15). Host-side; no box isolation change.
 - s1: stack secrets (§2.11, §2.3): `agentbox stack ls|run` and `secret --stack`: Keychain secrets for plain Compose stacks on the host, delivered through Compose `environment:` secrets, never a file. For containerized-010 (finance-030). Host-side; no box isolation change.
+- r6: prompt and command file reader (§2.3, §2.7): one reader for `run`, `schedule add`, `schedule edit`, and the fire's job copy. One walk with folder descriptors, one `O_NOFOLLOW | O_NONBLOCK` open, regular file, 1 MiB cap, the same bytes hashed and sent; a path through a `rw` mount must end in that mount. Host-side; closes a T1 gap; no box change.
 - p2: image pruning (§2.10, §2.3, §2.8, §2.9): every update and the daily patch job remove superseded agentbox images (keep current and one previous, and any image a container uses) and build cache unused for 24 h; `update --prune`; freed space in the record, the applied post and the fleet report. After the 2026-10-28 full Docker disk (containerized-006). Host-side; no box isolation change.
 
 ## 9. Usability balance (architect, post-review)

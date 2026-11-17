@@ -389,7 +389,7 @@ def test_session_prints_host_config_changes(roots, monkeypatch, capsys):
 
     setup_running_box(roots, monkeypatch, {})
     monkeypatch.setattr(cli, "ensure_up", lambda b: None)
-    monkeypatch.setattr(cli.subprocess, "call", lambda argv: 0)
+    monkeypatch.setattr(cli.subprocess, "call", lambda argv, **kw: 0)
     snaps = iter([
         {"items": {"/w/p: .git/config [core.fsmonitor]": "missing"}, "incomplete": False},
         {"items": {"/w/p: .git/config [core.fsmonitor]": "ab12 x"}, "incomplete": True},

@@ -317,7 +317,7 @@ def list_items(cfg: Config, stack: str) -> list[tuple[str, str]]:
     if not secretstore.keychain_available():
         raise secretstore.SecretError(secretstore.KEYCHAIN_ONLY_MAC)
     try:
-        r = subprocess.run(["security", "dump-keychain"], capture_output=True, text=True)
+        r = subprocess.run(["security", "dump-keychain"], capture_output=True, text=True, cwd="/")
     except FileNotFoundError:
         raise secretstore.SecretError("security: command not found") from None
     if r.returncode != 0:

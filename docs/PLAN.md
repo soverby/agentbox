@@ -209,7 +209,8 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
   non-root user protects system paths (doctor 16).
 - `/home/agent` is a per-profile named volume (logins, caches, config).
 - Git setup at `up`: the CLI copies host `user.name`/`user.email` into the
-  box `~/.gitconfig`, sets `url."https://github.com/".insteadOf
+  box `~/.gitconfig` (host git runs from `/`, §2.3), sets
+  `url."https://github.com/".insteadOf
   git@github.com:` (port 22 is blocked), and runs `gh auth setup-git` so
   `git push` uses `GH_TOKEN`.
 - The container runs `sleep infinity` under `init`. All agent processes start
@@ -275,6 +276,34 @@ installed from). Profiles live in
 `~/.config/agentbox/profiles/<name>.toml`; state (generated config, logs,
 transcripts) in `~/.local/state/agentbox/<name>/`. The CLI works from any
 directory.
+
+Host processes: the CLI starts every host process (`git`, `docker`,
+`docker compose`, `security`, `op`, `gh`, `launchctl`, `crontab`, `open`,
+`sysctl`, `pmset`, the fire hook, `report_command`, a command job) with the
+working directory `/`. A session usually starts in a `rw` mount, and the
+agent can write that folder. A host tool that reads its working directory
+reads what the agent planted: host git finds a repository there (a `.git`
+file with `gitdir:` points git at any path; a config line that git cannot
+parse makes it fail), and `docker compose` reads a `.env` file there. No
+box can write `/`. `docker.run` uses `/` as its default.
+
+- Host `git config --global --get` (the git identity at `up`) also runs
+  without the inherited variables that point git at a repository
+  (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`,
+  `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_NAMESPACE`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`), and with
+  `GIT_CEILING_DIRECTORIES=/`. A `GIT_DIR` that points into a mount makes
+  git read that config also from `/`. The ceiling is a second layer: from
+  `/` git has no parent to search.
+- Paths that the CLI gives to these processes are absolute.
+  `AGENTBOX_REPO`, `AGENTBOX_CONFIG_HOME` and `AGENTBOX_STATE_HOME` are
+  made absolute against the start directory when the CLI reads them.
+- Exceptions: `stack run` execs the owner's command in the stack directory
+  (§2.11): the owner names the directory and the command. Open gap: the
+  headless run (`run_headless`) starts `docker compose exec` with an
+  absolute `-f` and `-p`, but it still inherits the working directory. It
+  gets `/` with the next change to that function.
+- A unit test fails when a process call in the CLI does not name `cwd`.
 
 Profile resolution: commands take `[profile]`; if it is omitted, the CLI uses
 the profile whose mount contains the current directory, and starts the agent
@@ -1640,6 +1669,7 @@ P6; P7 needs P3.
 - p1: Python line and patch updates (§2.9, §2.1, §2.3): `PYTHON_LINE`, daily `update --python-patch` host job with Slack posts, uv coupling, `--python-line` with an offline lock check. After the 1.1.1 regression (3.15). Host-side; no box isolation change.
 - s1: stack secrets (§2.11, §2.3): `agentbox stack ls|run` and `secret --stack`: Keychain secrets for plain Compose stacks on the host, delivered through Compose `environment:` secrets, never a file. For containerized-010 (finance-030). Host-side; no box isolation change.
 - s2: stack manifest refs (§2.11): an explicit `ref` in a manifest must not name an item in the agentbox namespace (`_shared`, any profile, any stack), in any ref form, under any backend. Host-side; no box isolation change.
+- w1: host processes (§2.3): every host process that the CLI starts runs with the working directory `/`; host git also runs without inherited repository variables. Host-side; no box isolation change.
 - p2: image pruning (§2.10, §2.3, §2.8, §2.9): every update and the daily patch job remove superseded agentbox images (keep current and one previous, and any image a container uses) and build cache unused for 24 h; `update --prune`; freed space in the record, the applied post and the fleet report. After the 2026-10-28 full Docker disk (containerized-006). Host-side; no box isolation change.
 
 ## 9. Usability balance (architect, post-review)

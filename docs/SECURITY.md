@@ -91,6 +91,18 @@ Safe practice:
 6. Do not start host Claude Code in the folder before you check `.claude/`
    and `.mcp.json`.
 
+**The CLI itself.** agentbox starts its own host commands (`git`, `docker`,
+`docker compose`, the Keychain and 1Password tools, and the others) with
+the working directory `/`, also when you start agentbox in a mount. So a
+`.git` or `.env` that the agent plants in the mount does not change them.
+Host `git` also runs without inherited repository variables such as
+`GIT_DIR`. One exception: a headless run still starts `docker compose exec`
+in the directory where you start it (`cli/agentbox/cli.py`,
+`run_headless`). `stack run` runs your command in the stack directory, on
+purpose. Enforced in `cli/agentbox/docker.py` and `cli/agentbox/box.py`; a
+unit test fails when a process call in the CLI does not name its working
+directory.
+
 **Detection.** The CLI snapshots the host-executed config in each `rw`
 mount before each session and headless run, scans again at the end, and
 warns about every change (`cli/agentbox/hostscan.py`; called from

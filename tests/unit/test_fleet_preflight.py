@@ -1,12 +1,15 @@
 """Fleet preflight gate (tests/fleet_preflight.py, ticket containerized-023).
 
-The gate runs as a command (as before a merge), on temp homes only. The
-"branch" with an injected failure is a temp copy of this repo's `cli/` with
-one function wrapped at the end of its module.
+The gate runs as a command (as before a merge), on temp homes only. A
+"branch" with an injected change is a temp copy of this repo's `cli/` with one
+function wrapped at the end of its module. Mounts are dirs of this repo: a
+temp dir is under a denied system tree on macOS. A `rw` mount of this repo is
+allowed when neither child's repo identity is this repo (gate item (c)).
 """
 
 import json
 import os
+import plistlib
 import shutil
 import stat
 import subprocess
@@ -22,55 +25,73 @@ sys.path.insert(0, str(ROOT / "tests"))
 import fleet_preflight  # noqa: E402
 
 PROFILE = """
+{box}
 [[mount]]
 host = "{mount}"
-mode = "ro"
+mode = "{mode}"
 {extra}
 """
 
 
-def job(profile: str, name: str) -> dict:
-    return {"profile": profile, "name": name, "kind": "agent", "agent": "claude",
+def profile(mount, mode="ro", box="", extra=""):
+    return PROFILE.format(mount=mount, mode=mode, box=box, extra=extra)
+
+
+def job(profile: str, name: str, agent="claude") -> dict:
+    return {"profile": profile, "name": name, "kind": "agent", "agent": agent, "model": None,
             "argv": ["/usr/bin/python3", "-m", "agentbox.cli", "schedule", "_fire"],
             "env": {"PATH": "/usr/bin:/bin"}}  # fmt: skip
 
 
+PLISTS = {
+    "com.agentbox.alpha.daily": ["/x/agentbox", "schedule", "_fire", "alpha", "daily"],
+    "com.agentbox._update": ["/x/agentbox", "update", "--python-patch"],
+    "com.agentbox._report": ["/x/agentbox", "schedule", "report", "--post"],
+    "com.agentbox.bad.cmd": ["/x/agentbox", "no-such-command"],
+    "com.other.thing": ["/x/other"],  # not an agentbox LaunchAgent: ignored
+}
+
+
 @pytest.fixture
 def homes(tmp_path):
-    """Config and state homes like a deployed host. Mounts are read-only
-    dirs of this repo: a temp dir is under a denied system tree on macOS."""
-    cfg, state = tmp_path / "cfg", tmp_path / "state"
+    """Config, state and LaunchAgents dirs like a deployed host."""
+    cfg, state, la = tmp_path / "cfg", tmp_path / "state", tmp_path / "la"
     prof = cfg / "profiles"
     (prof / "retired").mkdir(parents=True)
+    la.mkdir()
     (cfg / "config.toml").write_text('secret_prefix = "agentbox-test-preflight"\n')
-    (prof / "alpha.toml").write_text(PROFILE.format(mount=ROOT / "examples", extra=""))
-    (prof / "beta.toml").write_text(
-        PROFILE.format(mount=ROOT / "docs", extra='[network]\nmode = "open"\n')
-    )
-    (prof / "broken.toml").write_text(PROFILE.format(mount=tmp_path / "missing", extra=""))
+    (prof / "alpha.toml").write_text(profile(ROOT / "examples"))
+    (prof / "beta.toml").write_text(profile(ROOT / "docs", extra='[network]\nmode = "open"\n'))
+    (prof / "solo.toml").write_text(profile(ROOT / "examples", box='[box]\nagents = ["claude"]'))
+    (prof / "broken.toml").write_text(profile(tmp_path / "missing"))
     (prof / "alpha.toml.bak-20261029").write_text("not toml [")
     (prof / "gamma.bak.toml").write_text("not toml [")
     (prof / "retired" / "old.toml").write_text("not toml [")
     (state / "beta").mkdir(parents=True)
     (state / "beta" / "subnet").write_text("7\n")
-    for p, n in (("alpha", "daily"), ("ghost", "orphan")):
+    for p, n, agent in (("alpha", "daily", "claude"), ("ghost", "orphan", "claude"),
+                        ("solo", "wrong-agent", "codex")):  # fmt: skip
         jd = state / p / "schedules" / n
         jd.mkdir(parents=True)
-        (jd / "job.json").write_text(json.dumps(job(p, n)))
-    return cfg, state
+        (jd / "job.json").write_text(json.dumps(job(p, n, agent)))
+    for label, argv in PLISTS.items():
+        (la / f"{label}.plist").write_bytes(
+            plistlib.dumps({"Label": label, "ProgramArguments": argv})
+        )
+    return cfg, state, la
 
 
-def run_gate(base, branch, cfg, state, *extra):
-    r = subprocess.run(
-        [sys.executable, str(GATE), "--base-repo", str(base), "--branch-repo", str(branch),
-         "--config-home", str(cfg), "--state-home", str(state), *extra],
-        capture_output=True, text=True, cwd="/", timeout=300,
-    )  # fmt: skip
+def run_gate(base, branch, homes, *extra, python=True, env=None):
+    cfg, state, la = homes
+    argv = [sys.executable, str(GATE), "--base-repo", str(base), "--branch-repo", str(branch),
+            "--config-home", str(cfg), "--state-home", str(state), "--launchagents-dir", str(la),
+            *(["--python", sys.executable] if python else []), *extra]  # fmt: skip
+    r = subprocess.run(argv, capture_output=True, text=True, cwd="/", timeout=300, env=env)
     lines = {}
     for line in r.stdout.splitlines():
         word, _, rest = line.partition(" ")
         item, _, detail = rest.partition(": ")
-        if word != "summary:":
+        if word in fleet_preflight.WORDS:
             lines[item] = (word, detail)
     return r, lines
 
@@ -92,45 +113,62 @@ def set_read_only(root: Path, ro: bool):
             p.chmod(0o444 if ro else 0o644)
 
 
-def test_same_repo_all_same_and_homes_untouched(homes, tmp_path):
-    cfg, state = homes
-    before = listing(cfg, state)
-    set_read_only(cfg, True)
-    set_read_only(state, True)
+EXPECTED = {
+    "profile:alpha": ("SAME", "ok"),
+    "profile:beta": ("SAME", "ok"),
+    "profile:solo": ("SAME", "ok"),
+    "job:alpha/daily": ("SAME", "ok"),
+    "launchd:com.agentbox.alpha.daily": ("SAME", "ok"),
+    "launchd:com.agentbox._update": ("SAME", "ok"),
+    "launchd:com.agentbox._report": ("SAME", "ok"),
+}
+
+
+def test_same_repo_and_homes_untouched(homes, tmp_path):
+    before = listing(*homes)
+    for h in homes:
+        set_read_only(h, True)
     try:
-        r, lines = run_gate(ROOT, ROOT, cfg, state, "--json", str(tmp_path / "out.json"))
+        r, lines = run_gate(ROOT, ROOT, homes, "--json", str(tmp_path / "out.json"))
     finally:
-        set_read_only(cfg, False)
-        set_read_only(state, False)
+        for h in homes:
+            set_read_only(h, False)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert set(lines) == {"profile:alpha", "profile:beta", "profile:broken",
-                          "job:alpha/daily", "job:ghost/orphan"}  # fmt: skip
-    assert all(word == "SAME" for word, _ in lines.values()), lines
-    assert lines["profile:alpha"] == ("SAME", "ok") and lines["job:alpha/daily"] == ("SAME", "ok")
-    assert lines["profile:beta"] == ("SAME", "ok")
+    assert f"interpreter: {sys.executable} (from --python)" in r.stdout
+    assert set(lines) == set(EXPECTED) | {"profile:broken", "job:ghost/orphan",
+                                          "job:solo/wrong-agent",
+                                          "launchd:com.agentbox.bad.cmd"}  # fmt: skip
+    for k, v in EXPECTED.items():
+        assert lines[k] == v, (k, lines[k])
+    word, detail = lines["profile:broken"]
+    assert word == "BROKEN" and "does not exist" in detail
     assert (
-        "fails on both" in lines["profile:broken"][1]
-        and "does not exist" in (lines["profile:broken"][1])
+        lines["job:ghost/orphan"][0] == "BROKEN"
+        and "no profile 'ghost'" in (lines["job:ghost/orphan"][1])
     )
-    assert "fails on both: ValueError: profile ghost did not load" in lines["job:ghost/orphan"][1]
-    # nothing written, created, or chmod-ed under the homes (read-only too)
-    assert listing(cfg, state) == before
+    # production refuses this fire: the gate must not say ok
+    assert lines["job:solo/wrong-agent"] == (
+        "BROKEN",
+        "ValueError: codex is not in [box] agents of solo",
+    )
+    word, detail = lines["launchd:com.agentbox.bad.cmd"]
+    assert word == "BROKEN" and "argument parser refused it" in detail
+    assert "summary: SAME 7, CHANGED 0, FIXED 0, REGRESSION 0, BROKEN 4" in r.stdout
+    # nothing written, created, or chmod-ed under the homes (they were read-only too)
+    assert listing(*homes) == before
     rows = {x["item"]: x for x in json.loads((tmp_path / "out.json").read_text())["rows"]}
     for p in ("profile:alpha", "profile:beta"):
         renders = rows[p]["base"]["renders"]
         assert "compose.json" in renders and "egress/squid.conf" in renders
         assert all(f == "compose.json" or f.startswith("egress/") for f in renders)
-        assert renders == rows[p]["branch"]["renders"]
 
 
 def test_subnet_file_is_used(homes, tmp_path):
     """The render uses <state>/<profile>/subnet: another index, another hash."""
-    cfg, state = homes
-    out1 = tmp_path / "1.json"
-    run_gate(ROOT, ROOT, cfg, state, "--json", str(out1))
-    (state / "beta" / "subnet").write_text("9\n")
-    out2 = tmp_path / "2.json"
-    run_gate(ROOT, ROOT, cfg, state, "--json", str(out2))
+    out1, out2 = tmp_path / "1.json", tmp_path / "2.json"
+    run_gate(ROOT, ROOT, homes, "--json", str(out1))
+    (homes[1] / "beta" / "subnet").write_text("9\n")
+    run_gate(ROOT, ROOT, homes, "--json", str(out2))
 
     def h(f):
         rows = json.loads(f.read_text())["rows"]
@@ -139,15 +177,15 @@ def test_subnet_file_is_used(homes, tmp_path):
     assert h(out1)["compose.json"] != h(out2)["compose.json"]
 
 
-def branch_copy(tmp_path, patches: dict[str, str]) -> Path:
+def repo_copy(tmp_path, name: str, patches: dict[str, str] | None = None) -> Path:
     """A repo copy whose modules get `patches[module]` appended."""
-    b = tmp_path / "branch"
+    b = tmp_path / name
     shutil.copytree(ROOT / "cli" / "agentbox", b / "cli" / "agentbox",
                     ignore=shutil.ignore_patterns("__pycache__"))  # fmt: skip
     shutil.copytree(ROOT / "presets", b / "presets")
     (b / "images" / "agent").mkdir(parents=True)
     (b / "images" / "agent" / "build.sh").write_text("#!/bin/sh\n")
-    for mod, code in patches.items():
+    for mod, code in (patches or {}).items():
         with (b / "cli" / "agentbox" / f"{mod}.py").open("a") as f:
             f.write("\n\n" + code)
     return b
@@ -161,39 +199,111 @@ INJECT_FAIL = {
         "        raise McpError('injected failure')\n"
         "    _preflight_orig_check(profile)\n"
     ),
-    "profile": (
-        "_preflight_orig_cmp = code_mount_problem\n\n\n"
-        "def code_mount_problem(profile, extra):\n"
-        "    return 'injected job failure'\n"
-    ),
+    "profile": ("def code_mount_problem(profile, extra):\n    return 'injected job failure'\n"),
 }
 
 
 def test_injected_failure_is_regression_exit_1(homes, tmp_path):
-    cfg, state = homes
-    br = branch_copy(tmp_path, INJECT_FAIL)
-    r, lines = run_gate(ROOT, br, cfg, state)
+    br = repo_copy(tmp_path, "branch", INJECT_FAIL)
+    r, lines = run_gate(ROOT, br, homes)
     assert r.returncode == 1, r.stdout + r.stderr
     assert lines["profile:beta"] == ("REGRESSION", "McpError: injected failure")
     assert lines["job:alpha/daily"] == ("REGRESSION", "ValueError: injected job failure")
     assert lines["profile:alpha"] == ("SAME", "ok")
-    assert "summary: SAME 3, CHANGED 0, FIXED 0, REGRESSION 2" in r.stdout
-    # the other way round, the same change is a fix
-    r, lines = run_gate(br, ROOT, cfg, state)
+    r, lines = run_gate(br, ROOT, homes)  # the other way round, the change is a fix
     assert r.returncode == 0
     assert lines["profile:beta"][0] == "FIXED" and lines["job:alpha/daily"][0] == "FIXED"
 
 
+RW_PROFILE = {"rwp": profile(ROOT / "examples", mode="rw")}
+
+
+def add_rw_profile(homes):
+    cfg, state, _ = homes
+    (cfg / "profiles" / "rwp.toml").write_text(RW_PROFILE["rwp"])
+    jd = state / "rwp" / "schedules" / "nightly"
+    jd.mkdir(parents=True)
+    (jd / "job.json").write_text(json.dumps(job("rwp", "nightly")))
+
+
+def test_box_load_refusing_rw_mounts_is_regression(homes, tmp_path):
+    """Reviewer mutation: box.load refuses every rw mount. The gate calls the
+    real box.load, so the profile and its job become REGRESSION."""
+    add_rw_profile(homes)
+    base = repo_copy(tmp_path, "base")
+    br = repo_copy(tmp_path, "branch", {"box": (
+        "_preflight_orig_load = load\n\n\n"
+        "def load(name):\n"
+        "    b = _preflight_orig_load(name)\n"
+        "    if any(m.mode == 'rw' for m in b.profile.mounts):\n"
+        "        raise BoxError('injected: rw mounts refused')\n"
+        "    return b\n"
+    )})  # fmt: skip
+    r, lines = run_gate(base, br, homes)
+    assert lines["profile:rwp"] == ("REGRESSION", "BoxError: injected: rw mounts refused")
+    assert lines["job:rwp/nightly"][0] == "REGRESSION"
+    assert "injected: rw mounts refused" in lines["job:rwp/nightly"][1]
+    assert lines["profile:alpha"] == ("SAME", "ok")
+    assert r.returncode == 1
+
+
+def test_sched_preflight_refusing_fires_is_regression(homes, tmp_path):
+    """Reviewer mutation: cli.sched_preflight refuses every fire."""
+    br = repo_copy(tmp_path, "branch", {"cli": (
+        "def sched_preflight(profile, agent, model=None, code=()):\n"
+        "    return 'injected: fire refused', []\n"
+    )})  # fmt: skip
+    r, lines = run_gate(ROOT, br, homes)
+    assert r.returncode == 1
+    assert lines["job:alpha/daily"] == ("REGRESSION", "ValueError: injected: fire refused")
+    assert lines["profile:alpha"] == ("SAME", "ok")
+
+
+def test_parser_change_is_regression(homes, tmp_path):
+    """A LaunchAgent command line that the branch parser refuses."""
+    br = repo_copy(tmp_path, "branch", {"cli": (
+        "_preflight_orig_build = build_parser\n\n\n"
+        "def build_parser():\n"
+        "    p = _preflight_orig_build()\n"
+        "    orig = p.parse_args\n\n"
+        "    def parse_args(args=None, namespace=None):\n"
+        "        if args and args[0] == 'update':\n"
+        "            p.error('injected: no update command')\n"
+        "        return orig(args, namespace)\n\n"
+        "    p.parse_args = parse_args\n"
+        "    return p\n"
+    )})  # fmt: skip
+    r, lines = run_gate(ROOT, br, homes)
+    assert r.returncode == 1
+    word, detail = lines["launchd:com.agentbox._update"]
+    assert word == "REGRESSION" and "injected: no update command" in detail
+    assert lines["launchd:com.agentbox._report"] == ("SAME", "ok")
+
+
+def test_branch_child_uses_base_repo_identity(homes, tmp_path):
+    """Item (c): a rw mount that overlaps only the branch worktree is fine
+    after the merge (the code then runs from base): SAME, not REGRESSION.
+    One that overlaps the base repo fails on both: BROKEN, not FIXED."""
+    add_rw_profile(homes)
+    other = repo_copy(tmp_path, "other")
+    r, lines = run_gate(other, ROOT, homes)  # mount is inside the branch (ROOT) only
+    assert lines["profile:rwp"] == ("SAME", "ok"), r.stdout + r.stderr
+    assert lines["job:rwp/nightly"] == ("SAME", "ok")
+    r, lines = run_gate(ROOT, other, homes)  # mount is inside the base (ROOT)
+    word, detail = lines["profile:rwp"]
+    assert word == "BROKEN" and "agentbox repo" in detail
+    assert r.returncode == 0
+
+
 def test_render_change_is_changed_exit_0(homes, tmp_path):
-    cfg, state = homes
-    br = branch_copy(tmp_path, {"egress": (
+    br = repo_copy(tmp_path, "branch", {"egress": (
         "_preflight_orig_render = render\n\n\n"
         "def render(*a, **kw):\n"
         "    files = _preflight_orig_render(*a, **kw)\n"
         "    files['squid.conf'] += '# preflight test\\n'\n"
         "    return files\n"
     )})  # fmt: skip
-    r, lines = run_gate(ROOT, br, cfg, state)
+    r, lines = run_gate(ROOT, br, homes)
     assert r.returncode == 0, r.stdout + r.stderr
     for p in ("profile:alpha", "profile:beta"):
         word, files = lines[p]
@@ -203,23 +313,75 @@ def test_render_change_is_changed_exit_0(homes, tmp_path):
 
 
 def test_gate_errors_exit_2(homes, tmp_path):
-    cfg, state = homes
-    r, _ = run_gate(ROOT, tmp_path / "nothing", cfg, state)
+    cfg, state, la = homes
+    r, _ = run_gate(ROOT, tmp_path / "nothing", homes)
     assert r.returncode == 2 and "has no cli/agentbox package" in r.stderr
-    r, _ = run_gate(ROOT, ROOT, cfg, state, "--json", str(state / "out.json"))
-    assert r.returncode == 2 and "inside a home" in r.stderr
-    assert not (state / "out.json").exists()
-    br = branch_copy(tmp_path, {"box": "raise SystemExit(3)\n"})
-    r, _ = run_gate(ROOT, br, cfg, state)
+    for h in (state, la):
+        r, _ = run_gate(ROOT, ROOT, homes, "--json", str(h / "out.json"))
+        assert r.returncode == 2 and "inside a home" in r.stderr
+        assert not (h / "out.json").exists()
+    br = repo_copy(tmp_path, "crash", {"box": "raise SystemExit(3)\n"})
+    r, _ = run_gate(ROOT, br, homes)
     assert r.returncode == 2 and "failed (rc 3)" in r.stderr
 
 
-def test_child_never_calls_writers_or_backends():
-    """Static guard on the child code: none of the calls that write the state
-    home, read a secret, or run Docker."""
-    for bad in ("state_dir(", "boxmod.load(", "box.load(", "delivery", "secretstore",
-                "docker", "write_", "mkdir", "_up(", "check_and_record", "allocate("):  # fmt: skip
-        assert bad not in fleet_preflight.CHILD, bad
+def test_wrong_code_imported_is_gate_error(homes, tmp_path):
+    """Item (b): when `agentbox` does not come from the given repo (an editable
+    install of main in that interpreter), the gate stops with exit 2."""
+    br = repo_copy(tmp_path, "elsewhere")
+    with (br / "cli" / "agentbox" / "__init__.py").open("a") as f:
+        f.write('\n__file__ = "/elsewhere/agentbox/__init__.py"\n')
+    r, _ = run_gate(ROOT, br, homes)
+    assert r.returncode == 2 and "imported from /elsewhere/agentbox" in r.stderr
+
+
+def test_interpreter_from_launcher_shebang_never_runs_it(homes, tmp_path):
+    """Item (a): the shebang of `agentbox` on PATH picks the interpreter; the
+    launcher itself is only read. Without one, the gate says it falls back."""
+    bindir, marker = tmp_path / "bin", tmp_path / "launcher-ran"
+    bindir.mkdir()
+    launcher = bindir / "agentbox"
+    launcher.write_text(f"#!{sys.executable}\nopen({str(marker)!r}, 'w').close()\n")
+    launcher.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bindir}:/usr/bin:/bin"}
+    r, lines = run_gate(ROOT, ROOT, homes, python=False, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"interpreter: {sys.executable} (from the shebang of {launcher})" in r.stdout
+    assert not marker.exists()
+    r, _ = run_gate(ROOT, ROOT, homes, python=False, env={**os.environ, "PATH": "/usr/bin:/bin"})
+    assert "FALLBACK" in r.stdout
+
+
+def test_child_guards_and_banned_calls():
+    """Static guard on the child code: the read-only guards and stubs are in
+    place, and none of the calls that write the state home, read a secret or
+    run Docker appear."""
+    child = fleet_preflight.CHILD
+    for need in (
+        "paths.state_dir = lambda name, create=True: _state_dir(name, create=False)",
+        "secretstore.fetcher = ",
+        "subprocess.Popen = refuse(",
+        "builtins.open = io.open = ro_open",
+        "os.open = ro_os_open",
+        "boxmod.load(name)",
+        "cli.sched_preflight(",
+        "build_parser().parse_args(",
+    ):
+        assert need in child, need
+    for bad in (
+        "create=True)",
+        "delivery.",
+        "docker.",
+        "write_",
+        ".mkdir(",
+        "_up(",
+        "check_and_record",
+        "allocate(",
+        "dispatch(",
+        "args.func(",
+        "ns.func(",
+    ):
+        assert bad not in child, bad
 
 
 def test_compare_words():
@@ -230,4 +392,5 @@ def test_compare_words():
         {"a": ok, "b": bad, "c": ok, "d": {"status": "ok", "renders": {"compose.json": "z"}},
          "e": {"status": "error", "error": "F"}},
     )  # fmt: skip
-    assert [r["result"] for r in rows] == ["SAME", "REGRESSION", "FIXED", "CHANGED", "CHANGED"]
+    assert [r["result"] for r in rows] == ["SAME", "REGRESSION", "FIXED", "CHANGED", "BROKEN"]
+    assert rows[-1]["detail"] == "base: E | branch: F"

@@ -294,11 +294,15 @@ Host processes: the CLI starts every host process (`git`, `docker`,
 `docker compose`, `security`, `op`, `gh`, `launchctl`, `crontab`, `open`,
 `sysctl`, `pmset`, the fire hook, `report_command`, a command job) with the
 working directory `/`. A session usually starts in a `rw` mount, and the
-agent can write that folder. A host tool that reads its working directory
-reads what the agent planted: host git finds a repository there (a `.git`
-file with `gitdir:` points git at any path; a config line that git cannot
-parse makes it fail), and `docker compose` reads a `.env` file there. No
-box can write `/`. `docker.run` uses `/` as its default.
+agent can write that folder. The rule: no host process starts in a folder
+that a box can write. A tool that looks for files in its working directory
+then finds what the agent planted there. Host git does repository
+discovery from it (a `.git` file with `gitdir:` points git at any path; a
+config line that git cannot parse makes it fail), and other tools look up
+per-directory config. No box can write `/`. `docker.run` uses `/` as its
+default. (`docker compose` with an absolute `-f` reads `.env` from the
+project directory, the directory of the first `-f` file, not from the
+working directory.)
 
 - Host `git config --global --get` (the git identity at `up`) also runs
   without the inherited variables that point git at a repository

@@ -107,8 +107,8 @@ def run(
     (rc 124) instead of raising. No input: stdin is /dev/null (inheriting it
     let `docker compose exec -T` during `up` swallow the stdin of the session
     command that follows). The working directory is `/` unless a caller names
-    another (PLAN §2.3): no box can write it, so no host tool reads a planted
-    `.git` or `.env` there."""
+    another (PLAN §2.3): no box can write it, so no host tool finds a planted
+    `.git` or other per-directory config there."""
     if capture:
         r = _run_capped(args, input, timeout, env, cwd, max_capture)
     else:

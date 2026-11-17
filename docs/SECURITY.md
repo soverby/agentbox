@@ -94,7 +94,8 @@ Safe practice:
 **The CLI itself.** agentbox starts its own host commands (`git`, `docker`,
 `docker compose`, the Keychain and 1Password tools, and the others) with
 the working directory `/`, also when you start agentbox in a mount. So a
-`.git` or `.env` that the agent plants in the mount does not change them.
+`.git` or other per-folder config that the agent plants in the mount does
+not change them.
 Host `git` also runs without inherited repository variables such as
 `GIT_DIR`. One exception: a headless run still starts `docker compose exec`
 in the directory where you start it (`cli/agentbox/cli.py`,

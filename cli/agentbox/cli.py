@@ -241,7 +241,7 @@ def session(b: boxmod.Box, cmd: list[str], env: dict[str, str] | None = None) ->
         snap = b.state / "hostscan" / f"session-{os.getpid()}-{secrets.token_hex(4)}.json"
         host_scan_start(b, snap)
         try:
-            return subprocess.call(argv, cwd="/")  # PLAN §2.3: compose reads .env in cwd
+            return subprocess.call(argv, cwd="/")  # PLAN §2.3: never a box-writable cwd
         finally:
             changes, incomplete = host_scan_end(b, snap)
             if msg := hostscan.report(changes, incomplete):

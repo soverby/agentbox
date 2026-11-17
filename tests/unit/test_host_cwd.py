@@ -1,7 +1,8 @@
 """Host processes run with the working directory `/` (PLAN §2.3).
 
-A session usually starts in a `rw` mount, a folder the agent can write. Host
-git there finds a planted `.git`; `docker compose` reads a planted `.env`.
+A session usually starts in a `rw` mount, a folder the agent can write. No
+host process starts there: host git would find a planted `.git`, and other
+tools look up per-directory config.
 """
 
 import ast
@@ -15,30 +16,19 @@ from agentbox import box as boxmod
 from agentbox import docker, paths
 
 CLI = Path(__file__).resolve().parents[2] / "cli" / "agentbox"
-SPAWN = {"run", "Popen", "call", "check_call", "check_output"}
-OS_SPAWN = {"system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp"}
+SPAWN = {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
+OS_SPAWN = {"system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp", "startfile"}
+# Modules that start processes (or open a browser) outside subprocess and os.
+NO_IMPORT = {"webbrowser", "pty", "multiprocessing", "asyncio", "concurrent", "_posixsubprocess"}
 # (file, function) -> why the call may name no cwd. Keep this list short.
 NO_CWD_OK = {
     # The owner's command runs in the stack directory: os.chdir(stack.dir) first (§2.11).
     ("stack.py", "run"): "os.chdir to the stack directory",
-    # Open gap (PLAN §2.3): owned by another change; absolute -f and -p.
+    # Open gap (PLAN §2.3): run_headless belongs to the prompt-file reader change.
+    # When this branch merges with that change: add cwd="/" to its Popen and
+    # remove this entry (the test fails while the entry is stale).
     ("cli.py", "run_headless"): "docker compose exec with absolute -f",
 }
-
-
-def _visit(fname: str, node, fn: str):
-    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-        fn = node.name
-    if isinstance(node, ast.Call):
-        yield fname, fn, node
-    for child in ast.iter_child_nodes(node):
-        yield from _visit(fname, child, fn)
-
-
-def _calls():
-    """(file, enclosing function, Call node) for every call in the CLI."""
-    for f in sorted(CLI.glob("*.py")):
-        yield from _visit(f.name, ast.parse(f.read_text(), filename=str(f)), "<module>")
 
 
 def _dotted(node) -> str:
@@ -49,40 +39,159 @@ def _dotted(node) -> str:
     return ""
 
 
-def test_no_aliased_subprocess_import():
-    """The AST check below matches `subprocess.<fn>`: an alias would hide a call."""
-    for f in sorted(CLI.glob("*.py")):
-        for node in ast.walk(ast.parse(f.read_text())):
-            if isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "os", "pty"):
-                names = {a.name for a in node.names}
-                assert not names & (SPAWN | OS_SPAWN | {"execv", "execvp", "execvpe"}), f.name
-            if isinstance(node, ast.Import):
+def _is_spawn(name: str) -> bool:
+    head, _, tail = name.rpartition(".")
+    if head == "subprocess":
+        return tail in SPAWN
+    if head == "os":
+        return tail.startswith(("exec", "spawn")) or tail in OS_SPAWN
+    return False
+
+
+def _annotations(tree) -> set[int]:
+    """ids of nodes inside type annotations (`p: subprocess.Popen` is no call)."""
+    roots = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.arg | ast.AnnAssign) and n.annotation is not None:
+            roots.append(n.annotation)
+        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.returns is not None:
+            roots.append(n.returns)
+    return {id(x) for r in roots for x in ast.walk(r)}
+
+
+def _visit(node, fn: str, parent_call):
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        fn = node.name
+    yield node, fn, parent_call
+    for child in ast.iter_child_nodes(node):
+        yield from _visit(child, fn, node if isinstance(node, ast.Call) else None)
+
+
+def problems(fname: str, source: str, no_cwd_ok=None) -> tuple[list[str], set]:
+    """(problems, allowed exceptions seen) for one module of the CLI."""
+    no_cwd_ok = NO_CWD_OK if no_cwd_ok is None else no_cwd_ok
+    tree = ast.parse(source, filename=fname)
+    ann = _annotations(tree)
+    out, seen = [], set()
+    for node, fn, parent in _visit(tree, "<module>", None):
+        where = f"{fname}:{getattr(node, 'lineno', 0)} {fn}"
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] in NO_IMPORT:
+                    out.append(f"{where}: import {a.name}")
+                if a.name in ("subprocess", "os") and a.asname:
+                    out.append(f"{where}: import {a.name} as {a.asname}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod.split(".")[0] in NO_IMPORT:
+                out.append(f"{where}: from {mod} import")
+            if mod in ("subprocess", "os"):
                 for a in node.names:
-                    assert not (a.name == "subprocess" and a.asname), f.name
-                    assert a.name not in ("pty", "multiprocessing", "asyncio"), (
-                        f"{f.name}: {a.name}"
-                    )
+                    if a.name == "*" or _is_spawn(f"{mod}.{a.name}"):
+                        out.append(f"{where}: from {mod} import {a.name}")
+        elif isinstance(node, ast.Call):
+            name = _dotted(node.func)
+            if name in ("__import__", "importlib.import_module", "import_module"):
+                out.append(f"{where}: dynamic import {name}")
+            mod = _dotted(node.args[0]) if node.args else ""
+            if name == "getattr" and mod in ("subprocess", "os"):
+                key = node.args[1] if len(node.args) > 1 else None
+                const = isinstance(key, ast.Constant) and isinstance(key.value, str)
+                if not const or _is_spawn(f"{mod}.{key.value}"):
+                    out.append(f"{where}: getattr on {mod}")
+            if not _is_spawn(name):
+                continue
+            has_cwd = any(k.arg == "cwd" for k in node.keywords)
+            if (fname, fn) in no_cwd_ok:
+                seen.add((fname, fn))
+                if has_cwd:
+                    out.append(f"{where}: {name} names cwd now: remove the NO_CWD_OK entry")
+                continue
+            if not has_cwd or name.startswith(("os.exec", "os.spawn")):
+                out.append(f"{where}: {name} names no cwd")
+        elif isinstance(node, ast.Attribute) and _is_spawn(_dotted(node)):
+            # a reference that is not the function of a call: `_r = subprocess.run`
+            is_func = isinstance(parent, ast.Call) and parent.func is node
+            if not is_func and id(node) not in ann:
+                out.append(f"{where}: bare reference to {_dotted(node)}")
+    return out, seen
 
 
 def test_every_process_call_names_cwd():
-    """A new host process call must name `cwd` (or go through docker.run, whose
-    default is `/`). Fails on a call site that inherits the caller's cwd."""
-    missing, seen_ok = [], set()
-    for fname, fn, call in _calls():
-        name = _dotted(call.func)
-        head, _, tail = name.rpartition(".")
-        spawn = (head.endswith("subprocess") and tail in SPAWN) or (
-            head == "os" and (tail.startswith(("exec", "spawn")) or tail in OS_SPAWN)
-        )
-        if not spawn:
-            continue
-        if (fname, fn) in NO_CWD_OK:
-            seen_ok.add((fname, fn))
-            continue
-        if not any(k.arg == "cwd" for k in call.keywords) or tail.startswith(("exec", "spawn")):
-            missing.append(f"{fname}:{call.lineno} {fn}: {name}")
-    assert missing == []
-    assert seen_ok == set(NO_CWD_OK), "an allowed exception has no call: remove it"
+    """A host process call must name `cwd` (or go through docker.run, whose
+    default is `/`). No alias, bare reference, dynamic import or other
+    process module may hide one."""
+    found, seen = [], set()
+    for f in sorted(CLI.glob("*.py")):
+        p, s = problems(f.name, f.read_text())
+        found += p
+        seen |= s
+    assert found == []
+    assert seen == set(NO_CWD_OK), "an allowed exception has no call: remove it"
+
+
+EVASIONS = [
+    "import subprocess\nsubprocess.getoutput('id')\n",
+    "import subprocess\nsubprocess.getstatusoutput('id')\n",
+    "import subprocess\nsubprocess.run(['id'])\n",
+    "import subprocess\n_r = subprocess.run\n_r(['id'])\n",
+    "import subprocess\nf = getattr(subprocess, 'x', subprocess.Popen)\n",
+    "import subprocess\ngetattr(subprocess, 'run')(['id'])\n",
+    "import os\nn = 'system'\ngetattr(os, n)('id')\n",
+    "import os\nos.system('id')\n",
+    "import os\nos.execvp('id', ['id'])\n",
+    "import os\n_e = os.execv\n",
+    "import webbrowser\nwebbrowser.open('http://x')\n",
+    "__import__('webbrowser').open('http://x')\n",
+    "import importlib\nimportlib.import_module('subprocess').run(['id'])\n",
+    "from webbrowser import open as o\n",
+    "import pty\n",
+    "import multiprocessing\n",
+    "import asyncio\n",
+    "from asyncio import create_subprocess_exec\n",
+    "import concurrent.futures\n",
+    "import subprocess as sp\nsp.run(['id'])\n",
+    "from subprocess import run\nrun(['id'])\n",
+    "from subprocess import getoutput\n",
+    "from os import system\n",
+    "from os import *\n",
+]
+
+
+@pytest.mark.parametrize("src", EVASIONS)
+def test_checker_catches_evasion(src):
+    """Mutation proof: each evasion, as a module of the CLI, is reported."""
+    found, _ = problems("scratch.py", src)
+    assert found, src
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "import subprocess\nsubprocess.run(['id'], cwd='/')\n",
+        "import subprocess\ndef k(p: subprocess.Popen) -> subprocess.Popen: return p\n",
+        "import subprocess\nx: subprocess.Popen | None = None\n",
+        "import subprocess\nr = subprocess.PIPE\ne = subprocess.TimeoutExpired\n",
+        "import os\nf = getattr(os, 'O_NOFOLLOW', 0)\n",
+    ],
+)
+def test_checker_accepts_safe_code(src):
+    assert problems("scratch.py", src) == ([], set())
+
+
+def test_checker_flags_stale_exception():
+    src = "import subprocess\ndef run_headless():\n    subprocess.Popen(['x'], cwd='/')\n"
+    found, seen = problems("cli.py", src)
+    assert seen == {("cli.py", "run_headless")}
+    assert found and "remove the NO_CWD_OK entry" in found[0]
+
+
+def _calls():
+    """(file, enclosing function, Call node) for every call in the CLI."""
+    for f in sorted(CLI.glob("*.py")):
+        for node, fn, _parent in _visit(ast.parse(f.read_text()), "<module>", None):
+            if isinstance(node, ast.Call):
+                yield f.name, fn, node
 
 
 def test_named_cwd_is_root_outside_docker_py():

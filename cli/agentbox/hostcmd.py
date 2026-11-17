@@ -9,21 +9,25 @@ rights of the user. A box must not be able to change the code that they start.
   and `~/` expanded, any other word relative to `/` (the working directory of
   the command). A path is checked also when it does not exist: a box can make
   a missing file in its mount.
-- Mounts: each `[[mount]]` whose `mode` is not "ro", in each profile file that
-  the CLI lists (`launch.list_profiles`). Only the TOML is read, not the full
-  schema, so a profile that fails another schema rule still counts.
+- Mounts: each `[[mount]]` whose `mode` is not exactly "ro", in each profile
+  file: each regular file in the profiles folder whose name ends in ".toml"
+  without regard to case. Only the TOML is read, not the full schema, so a
+  profile that fails another schema rule still counts.
 - Rule: the lookup of each path is followed one name at a time, through each
   symlink. The command is refused when the final realpath, or a real folder
   that holds a name on the way, is the same as or inside the realpath of a
-  `rw` mount (case-insensitive on macOS).
+  `rw` mount: by device and inode, or by text (case-insensitive and NFD on
+  macOS).
 - Cannot check (refused, with the cause): an unreadable or non-TOML profile
-  file, a mount without a string `host`, a `~user` or relative `host`, more
-  than MAX_LINKS symlinks, a program that is not an absolute path, a profiles
-  folder that cannot be listed.
+  file, a profile entry that is not a regular file or is over PROFILE_CAP, a
+  mount without a string `host`, a `~user` or relative `host`, more than
+  MAX_LINKS symlinks or MAX_NAMES names in a lookup, a program that is not an
+  absolute path, a profiles folder that cannot be listed.
 
 Not covered: files that the program loads at run time from other places
-(imports, PYTHONPATH, config, programs found on PATH), hard links, and boxes
-that still run with mounts from a profile file that changed since.
+(imports, PYTHONPATH, config, programs found on PATH), a path inside a word in
+another form (`-I/path`, a shell string), hard links, and boxes that still run
+with mounts from a profile file that changed since.
 """
 
 from __future__ import annotations
@@ -37,12 +41,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import paths
-from .launch import list_profiles
 from .profile import MountError, _expand_home
 
 KEYS = ("fire_command", "report_command")
 MAX_LINKS = 40  # symlinks followed in one lookup (Linux MAXSYMLINKS)
-SHEBANG_BYTES = 256  # bytes of the program read for its `#!` line
+MAX_NAMES = 4096  # names in one lookup; a longer path cannot be opened (PATH_MAX)
+SHEBANG_BYTES = 4096  # bytes of the program read for its `#!` line (kernels read 512+)
+PROFILE_CAP = 1024 * 1024  # bytes of a profile file; larger: cannot check
 REASON_CAP = 300  # characters of the one-line reason
 
 
@@ -51,6 +56,7 @@ class RwMount:
     profile: str
     host: str  # as written in the profile
     real: str  # realpath of the expanded host path
+    ident: tuple[int, int] | None = None  # (st_dev, st_ino) of `real`; None: does not exist
 
 
 @dataclass(frozen=True)
@@ -63,12 +69,53 @@ class CannotCheck(Exception):
     pass
 
 
+def _ident(path: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st.st_dev, st.st_ino
+
+
+def profile_entries(pdir: Path) -> list[str]:
+    """Names in `pdir` that end in ".toml" without regard to case: on a
+    case-insensitive disk `box.load("x")` opens `x.TOML`. Sorted. Raises
+    OSError when the folder cannot be listed."""
+    return sorted(n for n in os.listdir(pdir) if n.casefold().endswith(".toml"))
+
+
+def read_profile(path: Path) -> bytes:
+    """The bytes of a profile file. Follows a symlink (as the loader does);
+    never blocks on a FIFO or device; at most PROFILE_CAP bytes. Raises
+    CannotCheck with the cause."""
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise CannotCheck("is not a regular file")
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        raise CannotCheck(f"cannot be opened ({e.strerror or e})") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise CannotCheck("is not a regular file")
+        chunks, size = [], 0
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > PROFILE_CAP:
+                raise CannotCheck(f"is larger than {PROFILE_CAP // 1024 // 1024} MiB")
+        return b"".join(chunks)
+    except OSError as e:
+        raise CannotCheck(f"cannot be read ({e.strerror or e})") from None
+    finally:
+        os.close(fd)
+
+
 def rw_mounts(pdir: Path | None = None) -> Mounts:
-    """Every mount whose mode is not "ro", of every profile file in `pdir`
-    (default: the profiles folder of the config home)."""
+    """Every mount whose mode is not exactly "ro", of every profile file in
+    `pdir` (default: the profiles folder of the config home)."""
     pdir = paths.profiles_dir() if pdir is None else pdir
     try:
-        os.listdir(pdir)
+        entries = profile_entries(pdir)
     except FileNotFoundError:
         return Mounts((), ())
     except OSError as e:
@@ -76,10 +123,14 @@ def rw_mounts(pdir: Path | None = None) -> Mounts:
     home = os.path.expanduser("~")
     rw: list[RwMount] = []
     unknown: list[str] = []
-    for name in list_profiles(pdir):
+    for entry in entries:
+        name = entry[: -len(".toml")]
         try:
-            data = tomllib.loads((pdir / f"{name}.toml").read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            data = tomllib.loads(read_profile(pdir / entry).decode("utf-8"))
+        except CannotCheck as e:
+            unknown.append(f"profile file {entry} {e}")
+            continue
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError):
             unknown.append(f"profile {name} cannot be read as TOML")
             continue
         raw = data.get("mount", [])
@@ -99,7 +150,8 @@ def rw_mounts(pdir: Path | None = None) -> Mounts:
             if not os.path.isabs(host):
                 unknown.append(f"profile {name}: mount {m['host']} is not an absolute path")
                 continue
-            rw.append(RwMount(name, m["host"], os.path.realpath(host)))
+            real = os.path.realpath(host)
+            rw.append(RwMount(name, m["host"], real, _ident(real)))
     return Mounts(tuple(rw), tuple(unknown))
 
 
@@ -107,20 +159,23 @@ def lookup(path: str) -> tuple[list[str], str]:
     """Follow the lookup of absolute `path` one name at a time, through each
     symlink. (The real folders that hold a name on the way, the final real
     path.) A missing name is kept as written, as os.path.realpath does.
-    Raises CannotCheck after MAX_LINKS symlinks or an unreadable link."""
+    Raises CannotCheck after MAX_LINKS symlinks, MAX_NAMES names, or an
+    unreadable link."""
     todo = path.split("/")[::-1]  # a stack: the next name is last
     cur = "/"
-    dirs: list[str] = []
-    links = 0
+    dirs: dict[str, None] = {}  # an ordered set: no quadratic search
+    links = names = 0
     while todo:
         name = todo.pop()
         if name in ("", "."):
             continue
+        names += 1
+        if names > MAX_NAMES:
+            raise CannotCheck(f"more than {MAX_NAMES} names in {path}")
         if name == "..":
             cur = os.path.dirname(cur)
             continue
-        if cur not in dirs:
-            dirs.append(cur)
+        dirs[cur] = None
         nxt = os.path.join(cur, name)
         try:
             st = os.lstat(nxt)
@@ -140,7 +195,7 @@ def lookup(path: str) -> tuple[list[str], str]:
         if target.startswith("/"):
             cur = "/"
         todo.extend(target.split("/")[::-1])
-    return dirs, cur
+    return list(dirs), cur
 
 
 def shebang_words(prog: str) -> list[str]:
@@ -184,12 +239,15 @@ def command_paths(argv) -> list[tuple[str, str]]:
 
 
 def _norm(p: str, ci: bool) -> str:
+    """ci (macOS): case folded and NFD-normalised, as APFS compares names."""
     p = p.rstrip("/") or "/"
-    return p.casefold() if ci else p
+    if not ci:
+        return p
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", p).casefold())
 
 
 def within(path: str, mount: str, ci: bool) -> bool:
-    """`path` is the same as or inside `mount` (both real, absolute)."""
+    """`path` is the same as or inside `mount` (both real, absolute), by text."""
     p, m = _norm(path, ci), _norm(mount, ci)
     return p == m or p.startswith(m.rstrip("/") + "/")
 
@@ -202,14 +260,21 @@ def problems(argv, mounts: Mounts | None = None, ci: bool | None = None) -> list
         return ["cannot check: the program is not an absolute path"]
     mounts = rw_mounts() if mounts is None else mounts
     out: list[str] = []
+    idents: dict[str, tuple[int, int] | None] = {}  # stat once per real path
     for what, path in command_paths(argv):
         try:
             dirs, real = lookup(path)
         except CannotCheck as e:
             out.append(f"cannot check: {e}")
             continue
+        on_way = (real, *dirs)
+        for x in on_way:
+            if x not in idents:
+                idents[x] = _ident(x)
+        seen = {idents[x] for x in on_way} - {None}
         for m in mounts.rw:
-            if any(within(x, m.real, ci) for x in (real, *dirs)):
+            # by identity (two spellings of one folder), or by text (also a missing root)
+            if m.ident in seen or any(within(x, m.real, ci) for x in on_way):
                 out.append(f"rw mount of profile {m.profile} ({m.host}) holds {path} ({what})")
     out += [f"cannot check: {u}" for u in mounts.unknown]
     return list(dict.fromkeys(out))

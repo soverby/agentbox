@@ -1170,7 +1170,9 @@ not run: `schedule ls` shows `warning: fire hook failed: refused: <reason>`,
 and `agentbox doctor` check 23 fails. The fire itself is not changed. The
 same rule applies to `report_command`; the fleet report then shows
 `report_command not run: <reason>`. The check does not see the files that the
-program loads (modules, config files). Keep those outside `rw` mounts too.
+program loads (modules, config files), and it does not see a path inside a
+shell string (`sh -c "..."`) or a joined option (`-I/path`). Keep those
+outside `rw` mounts too, and name the program directly as the first word.
 
 A consumer reads the payload from stdin and treats `detail` and `message` as
 data. They can hold text that the agent in the box chose:

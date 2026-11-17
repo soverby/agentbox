@@ -904,8 +904,8 @@ third-party router.
   at every place below. It refuses the command when a path of the command
   is in a `rw` mount of any profile, not only of the profile that fires.
   - Paths of the command: the program (the first word); each word of the
-    `#!` line of the program (the first 256 bytes, read only from a regular
-    file); each other word of the command. For a word `-x=VALUE` or
+    `#!` line of the program (the first 4096 bytes, read only from a
+    regular file); each other word of the command. For a word `-x=VALUE` or
     `--name=VALUE`, VALUE is a path too. A word is read as a path: an
     absolute word as it is, `~` and `~/` expanded, any other word relative
     to `/` (the working directory of the command). So a script for an
@@ -914,13 +914,20 @@ third-party router.
     it does not exist, because a box can make a missing file in its mount.
     A word that is not a path (an option, a module name) gives a path such
     as `/-m` that no mount holds.
-  - Mounts: each `[[mount]]` whose `mode` is not `ro`, in each profile file
-    that the CLI lists (`profiles/*.toml`, the same list as `agentbox ls`;
-    files in a subfolder such as `retired/` and names such as
-    `x.toml.bak-1` are not profiles and are not read). The check reads the
-    TOML only, not the full schema: a profile that fails another schema
-    rule still counts. The mount path gets `~` and `~/` expanded, then the
-    realpath (as `code_mount_problem`).
+  - Mounts: each `[[mount]]` whose `mode` is not exactly `ro` (so `RO` and
+    `ro ` count as writable), in each profile file. Profile files: each
+    entry of the profiles folder whose name ends in `.toml` without regard
+    to case (`x.TOML` too: on a case-insensitive disk `agentbox up x` opens
+    it). A symlink is followed, as the loader does. An entry that is not a
+    regular file (a folder, a FIFO, a device, a broken symlink) cannot be
+    checked. Files in a subfolder such as `retired/` and names such as
+    `x.toml.bak-1` are not profiles and are not read: the loader never
+    opens them. A profile file is opened without blocking, must be a
+    regular file when open, and is read up to 1 MiB; a larger file cannot
+    be checked. The check reads the TOML only, not the full schema: a
+    profile that fails another schema rule still counts. The mount path
+    gets `~` and `~/` expanded, then the realpath (as
+    `code_mount_problem`).
   - Rule: the check follows the lookup of each path one name at a time,
     through each symlink. It refuses when the final realpath, or a real
     folder that holds a name on the way (each folder of the path and the
@@ -933,11 +940,19 @@ third-party router.
     allowed (for example a `ro` repository with a `rw` data folder). The
     check does not stop at folders that only root can write: no `rw`
     mount can be `/`, `/Users`, `/home`, or `$HOME` (§2.3), so these never
-    match. On macOS the compare ignores case.
+    match. Two compares, and either one refuses: (1) by identity, the
+    device and inode of each real folder on the way and of the final file
+    against those of each mount root that exists, so two spellings of one
+    folder (case, Unicode NFC and NFD, firmlinks) match; (2) by text,
+    which also covers a mount root that does not exist. On macOS the text
+    compare ignores case and compares NFD-normalised text.
   - Cannot check: a profile file that cannot be read or is not valid
     TOML, a mount entry that has no string `host`, a `~user` or relative
-    `host`, more than 40 symlinks in a lookup, a program that is not an
-    absolute path, or a profiles folder that cannot be listed. Then the
+    `host`, more than 40 symlinks or more than 4096 names in one lookup
+    (a longer path cannot be opened: the limit keeps the check fast), a
+    program that is not an absolute path, a profiles folder that cannot be
+    listed, or a profile entry that is not a regular file or is larger
+    than 1 MiB. Then the
     command is refused and the reason names the cause. Reason: a box that
     started before the file changed keeps its mounts, and agentbox cannot
     see them in a broken file.
@@ -945,11 +960,13 @@ third-party router.
     at run time from other places (imports, modules on `PYTHONPATH`, config
     files, a program that `env` or a shell finds on `PATH`, the `#!` line
     of an interpreter that is itself a script); a path inside a word in
-    another form (`-I/path`, `a:b`); a hard link to
+    another form (`-I/path`, `-c/path`, `a:b`, or a shell string such as
+    `sh -c "cd / && /mount/x"`); a hard link to
     the program inside a mount (a box cannot make one to a file outside its
     mounts); a box that still runs with mounts from a profile file that was
     deleted or changed after it started. Keep the program and all that it
-    loads outside every `rw` mount.
+    loads outside every `rw` mount, and name the program directly as the
+    first word, not inside a shell string.
   - Reason text: one line, `rw mount of profile <name> (<host>) holds
     <path> (<what>)` or `cannot check: <cause>`, plus `(and N more)` when
     there are more; control, format, and line separator characters shown

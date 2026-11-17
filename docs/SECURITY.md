@@ -405,9 +405,11 @@ its exit code and records `hook` as `error: refused: <reason>` (job log,
 
 The check does not cover the files that the program loads at run time from
 other places: modules that it imports, its config files, and programs that it
-finds on `PATH`. A box that can write one of those can still change what the
-host runs (residual risk 25). Keep the program and all that it loads outside
-every `rw` mount.
+finds on `PATH`. It does not see a path inside a shell string or a joined
+option such as `-I/path`. A box that can write one of those can still change
+what the host runs (residual risk 25). Keep the program and all that it loads
+outside every `rw` mount, and name the program directly as the first word of
+the command, not inside a shell string.
 
 Without the setting, no process starts. agentbox adds no secret to the hook's
 environment or payload. The `detail` and `message` keys are untrusted box
@@ -545,12 +547,23 @@ agentbox does not solve these risks. It documents them.
     named. Keep prompt and command files outside `rw` mounts.
 25. **Code that a host command loads.** The program check of the fire hook
     and `report_command` covers the paths in the command and the `#!` line
-    of the program. It does not cover files that the program loads at run
-    time: imported modules, config files, programs that it finds on `PATH`,
-    or the `#!` line of an interpreter that is itself a script. If one of
-    these is in a `rw` mount, the box can change what the host runs. A box
-    that started before you changed or deleted its profile file keeps its
-    old mounts, and the check reads only the current files.
+    of the program. It does not cover:
+    - files that the program loads at run time: imported modules, config
+      files, programs that it finds on `PATH`, or the `#!` line of an
+      interpreter that is itself a script;
+    - a path inside a word in another form, for example `-I/path`,
+      `-c/path`, `a:b`, or a shell string such as
+      `sh -c "cd / && /mount/x"`;
+    - a hard link to the program inside a mount (a box cannot make one to
+      a file outside its mounts, but you can);
+    - a box that still runs with mounts from a profile file that you
+      changed or deleted after the box started: the check reads only the
+      current files.
+
+    If one of these is in a `rw` mount, the box can change what the host
+    runs. Name the hook program directly as the first word of the command.
+    Do not wrap it in a shell string. Stop and start a box again after you
+    change its mounts.
 
 ## Supply chain
 

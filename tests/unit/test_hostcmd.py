@@ -370,3 +370,137 @@ def test_check_23_sorts_after_22():
     res = [doctor.Result("PASS", "23-host-commands"), doctor.Result("PASS", "22-report")]
     got = sorted(res, key=lambda x: (doctor._num(x.check), x.check))
     assert [x.check for x in got] == ["22-report", "23-host-commands"]
+
+
+# ---------------------------------------------------------------- identity, listing, limits
+darwin_only = pytest.mark.skipif(
+    sys.platform != "darwin", reason="APFS: one folder has several spellings"
+)
+NFC, NFD = "café", "café"
+
+
+@darwin_only
+@pytest.mark.parametrize("mount_form,argv_form", [(NFC, NFD), (NFD, NFC)])
+def test_nfc_and_nfd_spellings_of_one_folder_match_by_identity(w, mount_form, argv_form):
+    (w / NFC).mkdir()
+    prog(w / NFC / "hook")
+    profile(w, "x", (str(w / mount_form), "rw"))
+    argv = [str(w / argv_form / "hook")]
+    for ci in (True, False):  # ci=False: the text compare cannot match; identity does
+        assert "rw mount of profile x (" in "\n".join(hostcmd.problems(argv, ci=ci))
+    assert chk(argv) is not None
+
+
+@darwin_only
+def test_case_spelling_matches_by_identity_without_the_text_compare(w):
+    prog(w / "Proj" / "hook")
+    profile(w, "x", (str(w / "proj"), "rw"))
+    assert hostcmd.problems([str(w / "PROJ" / "hook")], ci=False) != []
+
+
+def test_missing_mount_root_is_compared_by_nfd_text(w):
+    """No inode to compare: the text compare, NFD-normalised when ci."""
+    profile(w, "x", (str(w / NFC), "rw"))  # does not exist
+    argv = [str(w / NFD / "hook")]
+    assert hostcmd.rw_mounts().rw[0].ident is None
+    assert "rw mount of profile x (" in "\n".join(hostcmd.problems(argv, ci=True))
+    assert hostcmd.problems(argv, ci=False) == []  # Linux: two different names
+
+
+def test_case_insensitive_default_follows_the_platform(w, monkeypatch):
+    profile(w, "x", (str(w / "Missing"), "rw"))  # missing root: only the text compare
+    argv = [str(w / "missing" / "hook")]
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert hostcmd.problems(argv) != []
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert hostcmd.problems(argv) == []
+
+
+def test_profile_with_upper_case_suffix_counts(w):
+    p = prog(w / "proj" / "hook")
+    (w / "cfg" / "profiles" / "q.TOML").write_text(
+        f'[[mount]]\nhost = "{w / "proj"}"\nmode = "rw"\n'
+    )
+    assert "rw mount of profile q (" in allp([p])
+
+
+def test_symlinked_profile_file_is_followed_as_the_loader_does(w):
+    p = prog(w / "proj" / "hook")
+    real = w / "elsewhere.toml"
+    real.write_text(f'[[mount]]\nhost = "{w / "proj"}"\nmode = "rw"\n')
+    (w / "cfg" / "profiles" / "s.toml").symlink_to(real)
+    assert "rw mount of profile s (" in allp([p])
+
+
+@pytest.mark.parametrize("kind", ["fifo", "folder", "broken link"])
+def test_profile_entry_that_is_not_a_regular_file_cannot_be_checked(w, kind):
+    import threading
+
+    f = w / "cfg" / "profiles" / "n.toml"
+    if kind == "fifo":
+        os.mkfifo(f)
+    elif kind == "folder":
+        f.mkdir()
+    else:
+        f.symlink_to(w / "gone.toml")
+    got = []
+    t = threading.Thread(target=lambda: got.append(chk(["/bin/sh"])), daemon=True)
+    t.start()
+    t.join(10)  # a FIFO must never block the check (and with it the fire)
+    assert len(got) == 1 and got[0].startswith("cannot check: profile file n.toml ")
+
+
+def test_profile_file_over_the_cap_cannot_be_checked(w):
+    f = w / "cfg" / "profiles" / "big.toml"
+    f.write_text("# " + "x" * hostcmd.PROFILE_CAP + "\n")
+    assert chk(["/bin/sh"]) == "cannot check: profile file big.toml is larger than 1 MiB"
+
+
+def test_shebang_line_longer_than_256_bytes(w):
+    interp = prog(w / "proj" / "python")
+    line = "#!/usr/bin/env " + "-S " * 95 + interp  # about 300 bytes, last word in the mount
+    assert 280 < len(line) < 4096
+    p = prog(w / "bin" / "hook", line + "\nprint(1)\n")
+    profile(w, "x", (str(w / "proj"), "rw"))
+    assert f"holds {interp} (#! line)" in allp([p])
+
+
+def test_long_word_is_bounded_and_fast(w):
+    import threading
+    import time
+
+    profile(w, "x", (str(w / "proj"), "rw"))
+    word = "/" + "a/" * 200_000
+    got = []
+    t0 = time.monotonic()
+    t = threading.Thread(target=lambda: got.append(chk(["/bin/sh", word])), daemon=True)
+    t.start()
+    t.join(10)
+    assert got and got[0].startswith(f"cannot check: more than {hostcmd.MAX_NAMES} names in /a/a/")
+    assert time.monotonic() - t0 < 5
+    ok = "/" + "a/" * (hostcmd.MAX_NAMES - 10)  # under the bound: checked, quickly
+    t0 = time.monotonic()
+    assert chk(["/bin/sh", ok]) is None and time.monotonic() - t0 < 5
+
+
+def test_dotdot_is_followed(w):
+    prog(w / "proj" / "hook")
+    prog(w / "safe" / "hook")
+    profile(w, "x", (str(w / "proj"), "rw"))
+    assert "rw mount" in allp([str(w / "safe" / ".." / "proj" / "hook")])
+    assert hostcmd.problems([str(w / "proj" / ".." / "safe" / "hook")]) == []
+
+
+def test_relative_symlink_target_is_relative_to_the_link(w):
+    prog(w / "proj" / "hook")
+    (w / "bin").mkdir()
+    (w / "bin" / "hook").symlink_to("../proj/hook")  # relative target
+    profile(w, "x", (str(w / "proj"), "rw"))
+    assert "rw mount of profile x (" in allp([str(w / "bin" / "hook")])
+
+
+@pytest.mark.parametrize("mode", ["RO", "ro ", " ro", "Ro"])
+def test_mode_that_only_looks_like_ro_counts_as_writable(w, mode):
+    p = prog(w / "proj" / "hook")
+    profile(w, "x", (str(w / "proj"), mode))
+    assert "rw mount of profile x (" in allp([p])

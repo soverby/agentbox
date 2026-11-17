@@ -46,6 +46,7 @@ from . import (
     report_outputs,
     schedule,
     secretstore,
+    srcfile,
     stack,
     term,
     updatelock,
@@ -306,6 +307,21 @@ def kill_run(b: boxmod.Box, run_id: str, proc: subprocess.Popen, all_procs: bool
         boxmod.dc(b, "exec", "-T", "agent", "sh", "-c", script, check=False, timeout=60)
 
 
+def read_job_file(path: Path | str, prof, what: str) -> srcfile.Source:
+    """A prompt or command file, read by the one safe reader (PLAN §2.3,
+    "Prompt and command files"). A refusal is a CliError (exit 1)."""
+    try:
+        src = srcfile.read(path, prof)
+    except srcfile.SourceError as e:
+        raise CliError(f"cannot read {what} file {path}: {e}") from None
+    if src.rw_mount is not None:
+        err(
+            f"warning: the {what} file {src.path} is in the rw mount {src.rw_mount}: "
+            "the agent in the box can change its text"
+        )
+    return src
+
+
 def run_headless(
     b: boxmod.Box,
     agent: str | None,
@@ -320,10 +336,8 @@ def run_headless(
     agent None: a command job; `prompt_file` is the script (PLAN §2.3), `model`
     must be None. Both kinds send the file on stdin."""
     cmd_job = agent is None
-    try:
-        data = prompt_file.read_bytes()
-    except OSError as e:
-        raise CliError(f"cannot read {'command' if cmd_job else 'prompt'} file: {e}") from None
+    src = read_job_file(prompt_file, b.profile, "command" if cmd_job else "prompt")
+    data = src.data  # read once: these bytes are hashed and sent (stdin below)
     started = datetime.now(UTC).isoformat(timespec="seconds")
     if cmd_job:
         if model is not None:
@@ -334,7 +348,7 @@ def run_headless(
             "kind": "cmd",
             "argv": argv,
             "env": run_env,
-            "cmd_file": str(prompt_file.resolve()),
+            "cmd_file": src.path,
             "cmd_sha256": hashlib.sha256(data).hexdigest(),
             "started": started,
             "timeout": timeout,
@@ -351,7 +365,7 @@ def run_headless(
             "argv": argv,
             "env": run_env,
             "prompt": "stdin",
-            "prompt_file": str(prompt_file.resolve()),
+            "prompt_file": src.path,
             "prompt_sha256": hashlib.sha256(data).hexdigest(),
             "started": started,
             "timeout": timeout,
@@ -378,7 +392,11 @@ def run_headless(
             host_scan_start(b, rd / "hostscan.json")
             env = {**run_env, runsmod.RUN_ENV: rd.name}
             cmd = launch.exec_argv(b.project, str(b.compose_file), wd, argv, tty=False, env=env)
-            with transcript.open("wb") as t, prompt_file.open("rb") as stdin:
+            # stdin: the bytes read above, from an unlinked file in the private run dir
+            with transcript.open("wb") as t, tempfile.TemporaryFile(dir=rd) as stdin:
+                stdin.write(data)
+                stdin.flush()
+                stdin.seek(0)
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         stdin=stdin)  # fmt: skip
                 copier = threading.Thread(target=runsmod.copy_capped, args=(proc.stdout, t),
@@ -1167,10 +1185,8 @@ def cmd_schedule_add(args) -> int:
             raise CliError(f"schedule {args.name} exists for {b.name}; use --force to replace it")
         old = schedule.load_job(b.name, args.name)
     what = "command" if kind == "cmd" else "prompt"
-    try:
-        data = Path(cmd_file or args.prompt_file).read_bytes()
-    except OSError as e:
-        raise CliError(f"cannot read {what} file: {e}") from None
+    src = read_job_file(cmd_file or args.prompt_file, b.profile, what)
+    data = src.data
     prog, extra = schedule.program_args()
     label = schedule.label_for(b.name, args.name)
     job = {
@@ -1187,7 +1203,7 @@ def cmd_schedule_add(args) -> int:
         "argv": schedule.fire_argv(prog, b.name, args.name),
         "env": schedule.job_env(extra),
         "created": schedule.now_iso(),
-        "source": str(Path(cmd_file or args.prompt_file).resolve()),
+        "source": src.path,
         "source_sha256": hashlib.sha256(data).hexdigest(),
     }
     if msg := code_mount_problem(b.profile, schedule.job_code_paths(job)):
@@ -1274,12 +1290,11 @@ def cmd_schedule_edit(args) -> int:
     jd = Path(job["dir"])
     what = "command" if kind == "cmd" else "prompt"
     if new_file is not None:
-        try:
-            data = Path(new_file).read_bytes()
-        except OSError as e:
-            raise CliError(f"cannot read {what} file: {e}") from None
+        # The mount rule needs the profile's mounts: no profile, no read.
+        src = read_job_file(new_file, boxmod.load(args.profile).profile, what)
+        data = src.data
         schedule.write_private(jd / schedule.job_file(kind), data)
-        job["source"] = str(Path(new_file).resolve())
+        job["source"] = src.path
         job["source_sha256"] = hashlib.sha256(data).hexdigest()
         print(f"{args.profile}/{args.name}: {what} replaced")
     if args.timeout is not None:

@@ -6,8 +6,8 @@ When the user names a prompt or command file in that mount, the host reader
 must not follow a symlink out of the mount, must not block on a FIFO, must cap
 the size, and must hash the bytes that it sends.
 
-Each test asserts the SAFE behaviour. A test that fails today carries a strict
-xfail marker with the ticket: remove the marker when the fix lands.
+Each test asserts the SAFE behaviour. The fix (srcfile.read, PLAN §2.3) removed
+the strict xfail markers. More cases: tests/unit/test_srcfile.py.
 """
 
 import errno
@@ -42,10 +42,6 @@ host = "{other}"
 path = "/other"
 mode = "ro"
 """
-
-GAP = "containerized-013: the reader follows symlinks, blocks on a FIFO and has no size cap"
-GAP_HASH = "containerized-013: run_headless reads the file twice; the hash is not of the sent bytes"
-xfail_gap = pytest.mark.xfail(strict=True, reason=GAP)
 
 
 def fake_bin(d: Path, name: str, body: str) -> None:
@@ -274,7 +270,6 @@ def assert_refused(blocked, rc, exc, seen_bytes: bytes):
 
 
 # ---------------------------------------------------------------- agentbox run
-@xfail_gap
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("case", CASES)
 def test_run_refuses_unsafe_file(world, case, kind):
@@ -289,7 +284,6 @@ def test_run_refuses_unsafe_file(world, case, kind):
 
 
 # ---------------------------------------------------------------- schedule add
-@xfail_gap
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("case", CASES)
 def test_schedule_add_refuses_unsafe_file(world, case, kind):
@@ -301,7 +295,6 @@ def test_schedule_add_refuses_unsafe_file(world, case, kind):
 
 
 # ---------------------------------------------------------------- schedule edit
-@xfail_gap
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("case", CASES)
 def test_schedule_edit_refuses_unsafe_file(world, case, kind):
@@ -350,7 +343,6 @@ def test_bounded_helper_unblocks_a_fifo(tmp_path):
 
 
 # ---------------------------------------------------------------- hash vs sent bytes
-@pytest.mark.xfail(strict=True, reason=GAP_HASH)
 @pytest.mark.parametrize("kind", KINDS)
 def test_run_records_hash_of_sent_bytes(world, monkeypatch, kind):
     """The agent swaps the file between the hash read and the stdin open

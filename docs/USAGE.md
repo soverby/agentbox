@@ -849,6 +849,13 @@ agentbox run myproject --agent claude --prompt-file task.md --timeout 30m
 
 - The CLI gives the prompt file to the agent on stdin (`claude -p`,
   `codex exec -`, `pi -p`). The prompt is never on a command line.
+- The prompt file (and the `--cmd-file` script) must be a regular file of
+  at most 1 MiB. `run`, `schedule add`, and `schedule edit` refuse a FIFO,
+  a device, or a folder. When the path goes into a `rw` mount of the
+  profile, the file must stay in that mount: a symlink out of the mount is
+  refused. A file in a `rw` mount gives a warning, because the agent can
+  change it. Keep prompt files outside `rw` mounts when you can. See
+  [SECURITY.md](SECURITY.md#t1-files).
 - The run starts in the mount that contains the current directory, else in
   the first mount.
 - If the box is not running, `run` starts it and stops it at the end. See

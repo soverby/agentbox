@@ -787,13 +787,15 @@ def probe_p1(run: Run, a: argparse.Namespace) -> dict:
         p.wait("squid ready", lambda: egress_logs_ready(ctx), 90)
         p.wait(
             "stubs ready",
-            lambda: sum(
-                1
-                for x in ("dns", "canary", "public")
-                for r in jsonl(logs / f"{x}.jsonl")
-                if r.get("event") == "ready"
-            )
-            >= 3,
+            lambda: (
+                sum(
+                    1
+                    for x in ("dns", "canary", "public")
+                    for r in jsonl(logs / f"{x}.jsonl")
+                    if r.get("event") == "ready"
+                )
+                >= 3
+            ),
             30,
         )
         # liveness: the canary logs a connection (from the dns stub)

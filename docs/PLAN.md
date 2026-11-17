@@ -922,7 +922,9 @@ third-party router.
     regular file (a folder, a FIFO, a device, a broken symlink) cannot be
     checked. Files in a subfolder such as `retired/` and names such as
     `x.toml.bak-1` are not profiles and are not read: the loader never
-    opens them. A profile file is opened without blocking, must be a
+    opens them. A name that starts with `.` (an editor lock file such as
+    `.#x.toml`, an AppleDouble file such as `._x.toml`) is not read: a
+    profile name cannot start with `.`, so no box can load it. A profile file is opened without blocking, must be a
     regular file when open, and is read up to 1 MiB; a larger file cannot
     be checked. The check reads the TOML only, not the full schema: a
     profile that fails another schema rule still counts. The mount path

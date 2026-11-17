@@ -249,6 +249,23 @@ def test_retired_and_backup_files_are_not_profiles(w):
     assert chk([p]) is None
 
 
+def test_dot_names_are_not_profiles(w):
+    """An editor lock symlink or an AppleDouble file must not refuse the hook:
+    a profile name cannot start with ".", so no box can load such a file."""
+    p = prog(w / "proj" / "hook")
+    pdir = w / "cfg" / "profiles"
+    (pdir / ".#live.toml").symlink_to("user@host.123")  # Emacs lock: a broken symlink
+    (pdir / "._live.toml").write_bytes(b"\x00\x05\x16\x07not toml")
+    (pdir / ".hidden.toml").write_text(f'[[mount]]\nhost = "{w / "proj"}"\nmode = "rw"\n')
+    profile(w, "live", (str(w / "proj"), "ro"))
+    assert chk([p]) is None
+    # the name rule this relies on: the loader refuses such a profile name
+    from agentbox import profile as profmod
+
+    with pytest.raises(profmod.ProfileError):
+        profmod.parse_profile({}, ".hidden")
+
+
 def test_no_profiles_folder_is_allowed(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTBOX_CONFIG_HOME", str(tmp_path / "none"))
     assert hostcmd.check(["/bin/sh"]) is None

@@ -79,9 +79,14 @@ def _ident(path: str) -> tuple[int, int] | None:
 
 def profile_entries(pdir: Path) -> list[str]:
     """Names in `pdir` that end in ".toml" without regard to case: on a
-    case-insensitive disk `box.load("x")` opens `x.TOML`. Sorted. Raises
-    OSError when the folder cannot be listed."""
-    return sorted(n for n in os.listdir(pdir) if n.casefold().endswith(".toml"))
+    case-insensitive disk `box.load("x")` opens `x.TOML`. A name that starts
+    with "." is left out: a profile name cannot start with "." (PLAN §2.7),
+    so no box can load it, and editors and macOS make such files
+    (`.#x.toml`, `._x.toml`). Sorted. Raises OSError when the folder cannot
+    be listed."""
+    return sorted(
+        n for n in os.listdir(pdir) if n.casefold().endswith(".toml") and not n.startswith(".")
+    )
 
 
 def read_profile(path: Path) -> bytes:

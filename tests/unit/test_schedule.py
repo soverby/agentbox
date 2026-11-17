@@ -1845,6 +1845,10 @@ def test_ls_and_run_now_show_a_failed_hook(hooked, cli_env, capsys, monkeypatch)
     (roots / "cfg" / "config.toml").write_text(
         (roots / "cfg" / "config.toml").read_text() + 'secret_prefix = "agentbox"\n'
     )
+    # cli_env's p1 mounts all of roots rw, which holds hook.sh: the program check
+    # (PLAN §2.7) would refuse the hook. Mount a subfolder, so the hook runs and fails.
+    (roots / "work").mkdir()
+    (roots / "cfg" / "profiles" / "p1.toml").write_text(PROFILE.format(mount=roots / "work"))
     job = make_job(roots, schedule.Spec(every=60))
     assert schedule.fire("p1", "daily", lambda *a: (0, roots), ok_preflight) == 0
     capsys.readouterr()

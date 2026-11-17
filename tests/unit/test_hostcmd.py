@@ -267,7 +267,13 @@ def test_profiles_folder_that_cannot_be_listed(w):
 def test_symlink_loop_cannot_be_checked(w):
     (w / "a").symlink_to(w / "b")
     (w / "b").symlink_to(w / "a")
-    assert chk([str(w / "a")]) == f"cannot check: more than 40 symlinks in {w / 'a'}"
+    import threading
+
+    got = []
+    t = threading.Thread(target=lambda: got.append(chk([str(w / "a")])), daemon=True)
+    t.start()
+    t.join(10)  # a lookup without a link limit never ends: fail, do not hang
+    assert got == [f"cannot check: more than 40 symlinks in {w / 'a'}"]
 
 
 # ---------------------------------------------------------------- reason text

@@ -439,7 +439,9 @@ agentbox does not solve these risks. It documents them.
     egress container rotates `egress.log` above 20 MB and truncates it above
     30 MB (`images/egress/entrypoint.sh`). An agent can therefore push old
     denials out of the log. `agentbox denied` reads at most the last 16 MB
-    of each file and at most 5,000 hosts (`cli/agentbox/denied.py`).
+    of each file and at most 5,000 hosts (`cli/agentbox/denied.py`). A log
+    line that it cannot parse does not stop it: it skips the line and shows
+    the number of skipped lines.
 16. **Pinned boxes keep running.** `agentbox up` and interactive sessions
     pin the box until `agentbox down`. A process that the agent leaves in a
     pinned box keeps running, with the secrets and network access of the
@@ -471,7 +473,8 @@ agentbox does not solve these risks. It documents them.
     disk.
 21. **`agentbox denied` offers names that the agent chose.** An agent can
     request a lookalike or attacker-owned domain so that you allow it. Allow
-    only names that you know.
+    only names that you know. The command offers only plain ASCII host
+    names, never a name with a leading `.` (a wildcard entry).
 22. **Scheduled-run notifications show agent text.** With
     `notify_webhook_secret` set, the last line of each run's transcript goes
     to your Slack channel, as capped and escaped plain text. A prompt-injected

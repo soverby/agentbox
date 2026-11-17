@@ -288,19 +288,32 @@ def test_p4_sent_calls_batch_refused_as_a_whole():
     assert kinds == {"jsonrpc-error"}
 
 
-def test_p5_evaluate_records_parser_errors_and_offers():
+def test_p5_evaluate_records_parser_errors_and_offers(monkeypatch):
     agent = "10.214.1.10"
     lines = [
         f'1.0 1 {agent} TCP_DENIED/403 3328 GET http://a[b/ - HIER_NONE/- text/html "-"\n',
         f'2.0 0 {agent} NONE_NONE/400 3523 - .example.org:443 - HIER_NONE/- text/html "-"\n',
         f'3.0 0 {agent} TCP_DENIED/403 10 CONNECT good.example.net:443 - HIER_NONE/- - "-"\n',
     ]
+    # The real parser (fixed): no traceback, the bad line is skipped.
+    ev = rp.p5_evaluate(lines, agent, ["example.com"])
+    assert ev["traceback"] is None and ev["per_line_errors"] == []
+    assert ev["offered"] == ["good.example.net"] and ev["wildcards_offered"] == []
+    # The harness still records a parser that raises (as before the fix).
+    real = rp.deniedmod.parse
+
+    def raising(lines, *a, **kw):
+        lines = list(lines)
+        if any("a[b" in ln for ln in lines):
+            raise ValueError("Invalid IPv6 URL")
+        return real(lines, *a, **kw)
+
+    monkeypatch.setattr(rp.deniedmod, "parse", raising)
     ev = rp.p5_evaluate(lines, agent, ["example.com"])
     assert ev["traceback"] and "ValueError" in ev["traceback"]
     assert len(ev["per_line_errors"]) == 1 and "a[b" in ev["per_line_errors"][0]
     ev = rp.p5_evaluate(lines[1:], agent, ["example.com"])
     assert ev["traceback"] is None and ev["offered"] == ["good.example.net"]
-    assert ev["wildcards_offered"] == []
 
 
 @pytest.mark.parametrize(

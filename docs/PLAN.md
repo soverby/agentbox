@@ -267,6 +267,19 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
 - A blocked domain is fixed in one command: `agentbox denied` lists recent
   denials from the log and offers to allow each; `agentbox allow <domain>`
   adds it to the profile and reloads squid.
+- The agent controls the URL that squid logs. So `agentbox denied` treats
+  each log line as hostile input:
+  - No log line can make it fail. A denied line from the agent that it
+    cannot parse (a URL that the URL parser refuses, a bad time stamp, any
+    other error) is skipped and counted. The command prints only the count
+    of skipped lines, never the line.
+  - It offers a host for `allow` only when the host is a plain host name
+    as the agent sent it: ASCII only (no case folding of non-ASCII
+    letters), no leading `.` (that is a wildcard entry for squid), and
+    valid by the allowlist rules (labels `a-z0-9-` of 1 to 63 characters,
+    at least two labels, at most 253 characters, no wildcard, control
+    character, IP literal or local name). A host that the log width cap may
+    have cut is not offered. Other hosts are listed with the reason.
 
 ### 2.3 Host CLI (`cli/agentbox/`, Python stdlib only, host Python ≥ 3.11)
 
@@ -1670,6 +1683,7 @@ P6; P7 needs P3.
 - s1: stack secrets (§2.11, §2.3): `agentbox stack ls|run` and `secret --stack`: Keychain secrets for plain Compose stacks on the host, delivered through Compose `environment:` secrets, never a file. For containerized-010 (finance-030). Host-side; no box isolation change.
 - s2: stack manifest refs (§2.11): an explicit `ref` in a manifest must not name an item in the agentbox namespace (`_shared`, any profile, any stack), in any ref form, under any backend. Host-side; no box isolation change.
 - w1: host processes (§2.3): every host process that the CLI starts runs with the working directory `/`; host git also runs without inherited repository variables. Host-side; no box isolation change.
+- d1: `agentbox denied` (§2.2): a log line that cannot be parsed is skipped and counted, never an error; a host is offered for `allow` only as a plain ASCII host name with no leading `.`. Host-side; no box isolation change.
 - p2: image pruning (§2.10, §2.3, §2.8, §2.9): every update and the daily patch job remove superseded agentbox images (keep current and one previous, and any image a container uses) and build cache unused for 24 h; `update --prune`; freed space in the record, the applied post and the fleet report. After the 2026-10-28 full Docker disk (containerized-006). Host-side; no box isolation change.
 
 ## 9. Usability balance (architect, post-review)

@@ -507,6 +507,9 @@ def cmd_denied(args) -> int:
             f"{denied.MAX_HOSTS} hosts not listed",
             file=sys.stderr,
         )
+    if stats.get("skipped"):  # the count only, never the line (PLAN §2.2)
+        print(f"note: {stats['skipped']} denied log line(s) could not be parsed; skipped",
+              file=sys.stderr)  # fmt: skip
     if args.json:
         print(json.dumps([d.as_json() for d in items], indent=1))
         return 0

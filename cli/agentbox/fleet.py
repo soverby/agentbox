@@ -194,6 +194,8 @@ class Report:
     drift: list[dict] = field(default_factory=list)
     carry: list[dict] = field(default_factory=list)  # pending / not_run_yet, for the next --post
     prune: dict | None = None  # the newest image prune that ended in the window (PLAN §2.10)
+    # Lines about host commands, after the summary (PLAN §2.8: "report_command not run").
+    host_notes: list[str] = field(default_factory=list)
 
     @property
     def scheduled(self) -> int:
@@ -231,6 +233,8 @@ class Report:
         }
         if self.prune is not None:  # added only when a prune ended in the window
             out["prune"] = self.prune
+        if self.host_notes:  # added only when a host command was not run
+            out["host_notes"] = list(self.host_notes)
         return out
 
 

@@ -386,21 +386,41 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
   this property is host code. Doctor 11 shows that the agent holds only its
   own declared secrets.
 
-### Fire hook (host side)
+### Fire hook and report command (host side)
 
 Not a box property. When the owner sets `fire_command` in `config.toml`, the
 host runs that program at the end of each scheduled fire, with the fire's
-result as JSON on stdin. No profile, job, or box can set it. Without the
-setting, no process starts. agentbox adds no secret to the hook's environment
-or payload. The `detail` and `message` keys are untrusted box output, and the
-CLI does not scrub them of secret values: a secret that the box prints as its
-last line reaches the hook, so the consumer must treat them as data. The hook
-has no shell, a time limit, and its own session. A failure never changes the
-exit code of the fire. `schedule run-now` and `schedule _fire` refuse to run
-when `AGENTBOX_FIRE_HOOK` is set, so a hook cannot chain fires. Enforced in
-`cli/agentbox/firehook.py` and `cli/agentbox/cli.py` (`_in_fire_hook`, the
-refusal in `run-now` and `_fire`). Proved by unit tests; there is no doctor check,
-because this property is host code.
+result as JSON on stdin. When the owner sets `report_command` and the
+`command` output, the fleet report runs that program. No profile, job, or box
+can change these settings. But a box can change each file in its `rw` mounts,
+and the host runs the program with the rights of the user. So, before it runs
+either command, the CLI checks each path of the command against the `rw`
+mounts of all profiles: the program, each folder and symlink on the way to
+it, its realpath, the words of its `#!` line, and each other word of the
+command, read as a path. When one of these is in a `rw` mount, or when a
+profile file cannot be read, the CLI does not run the command. The fire keeps
+its exit code and records `hook` as `error: refused: <reason>` (job log,
+`last.json`, `schedule ls`). The fleet report shows `report_command not run:
+<reason>`. `schedule add` and `schedule edit` warn. Doctor 23 fails.
+
+The check does not cover the files that the program loads at run time from
+other places: modules that it imports, its config files, and programs that it
+finds on `PATH`. A box that can write one of those can still change what the
+host runs (residual risk 25). Keep the program and all that it loads outside
+every `rw` mount.
+
+Without the setting, no process starts. agentbox adds no secret to the hook's
+environment or payload. The `detail` and `message` keys are untrusted box
+output, and the CLI does not scrub them of secret values: a secret that the
+box prints as its last line reaches the hook, so the consumer must treat them
+as data. The hook has no shell, a time limit, and its own session. A failure
+never changes the exit code of the fire. `schedule run-now` and `schedule
+_fire` refuse to run when `AGENTBOX_FIRE_HOOK` is set, so a hook cannot chain
+fires. Enforced in `cli/agentbox/hostcmd.py` (the program check),
+`cli/agentbox/firehook.py`, `cli/agentbox/report_outputs.py`, and
+`cli/agentbox/cli.py` (`_in_fire_hook`, the refusal in `run-now` and `_fire`).
+Proved by unit tests (`tests/unit/test_hostcmd.py`, `test_schedule.py`) and by
+doctor 23 for the program check.
 
 ### Doctor on every session
 
@@ -523,6 +543,14 @@ agentbox does not solve these risks. It documents them.
     profile can make the file a symlink, and the reader follows it to any
     host file that you can read and sends that file into the box that you
     named. Keep prompt and command files outside `rw` mounts.
+25. **Code that a host command loads.** The program check of the fire hook
+    and `report_command` covers the paths in the command and the `#!` line
+    of the program. It does not cover files that the program loads at run
+    time: imported modules, config files, programs that it finds on `PATH`,
+    or the `#!` line of an interpreter that is itself a script. If one of
+    these is in a `rw` mount, the box can change what the host runs. A box
+    that started before you changed or deleted its profile file keeps its
+    old mounts, and the check reads only the current files.
 
 ## Supply chain
 

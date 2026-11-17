@@ -32,6 +32,7 @@ from . import (
     egress,
     firehook,
     fleet,
+    hostcmd,
     hostscan,
     images,
     launch,
@@ -557,7 +558,9 @@ def cmd_doctor(args) -> int:
             (b.state / boxmod.PIN_FILE).unlink(missing_ok=True)  # stale: box is down
             boxmod.up(b)
         try:
-            ok = print_results([*doc.full(b), doc.check_22()])  # 22 is host-level: once per call
+            # 22 and 23 are host-level: once per call, and not in doc.full, so the
+            # update job's scratch doctor never runs them (PLAN §4)
+            ok = print_results([*doc.full(b), doc.check_22(), doc.check_23()])
         finally:
             if started:  # stop it again unless pinned or another session uses it
                 why = stop_if_idle(b)
@@ -1249,10 +1252,20 @@ def cmd_schedule_add(args) -> int:
     return 0
 
 
+def hook_warning(cfg: paths.Config) -> str | None:
+    """`schedule add` / `edit` (PLAN §2.7): a warning when the program check
+    refuses fire_command. The job itself is fine, so it is not refused."""
+    if cfg.fire_command is None or not (why := hostcmd.check(cfg.fire_command)):
+        return None
+    return f"warning: the fire hook (fire_command) will not run: {why}"
+
+
 def schedule_warnings(b: boxmod.Box, agent: str | None, model: str | None,
                       extra: dict) -> list[str]:  # fmt: skip
     error, warns = sched_check(b.profile, b.cfg, agent, model)
     out = [f"warning: {x}" for x in ([error] if error else []) + warns]
+    if hook := hook_warning(b.cfg):
+        out.append(hook)
     if "PYTHONPATH" in extra:
         out.append(
             "warning: no installed `agentbox` command was found, so the job runs "
@@ -1307,6 +1320,9 @@ def cmd_schedule_edit(args) -> int:
         print(f"{args.profile}/{args.name}: timeout {args.timeout}")
     if new_file is not None or args.timeout is not None:
         schedule.write_private(jd / "job.json", (json.dumps(job, indent=1) + "\n").encode())
+    with contextlib.suppress(paths.ConfigError):  # a config error shows in every other command
+        if hook := hook_warning(paths.load_config()):
+            err(hook)
     return 0
 
 
@@ -1463,6 +1479,12 @@ def cmd_schedule_report(args) -> int:
                                  investigate=not args.no_investigate, cfg=cfg,
                                  scrubber=scrubber)  # fmt: skip
         outs = cfg.report_outputs if args.post else (("json",) if args.json else ("stdout",))
+        if "command" in outs and (note := report_outputs.command_refusal(cfg)):
+            # PLAN §2.8: the report says so; the other outputs deliver as usual
+            rep.host_notes.append(note)
+            outs = tuple(o for o in outs if o != "command")
+            if not outs:
+                raise report_outputs.OutputError(note)
         failures = []
         for name in outs:
             out = report_outputs.OUTPUTS[name]

@@ -24,6 +24,7 @@ from . import (
     doctor_router,
     egress,
     fleet,
+    hostcmd,
     launch,
     mcpgw,
     network,
@@ -664,4 +665,28 @@ def check_22() -> Result:
             bad.append(f"{label} state unknown ({state})")
     if ujob is None:
         good.append(f"no Python update job installed ({UPDATE_INSTALL})")
+    return Result("FAIL" if bad else "PASS", name, "; ".join(bad or good))
+
+
+def check_23() -> Result:
+    """Host commands (PLAN §2.7, §4). Host-level: run once per `doctor` call,
+    never by the update job's scratch doctor. `fire_command` and
+    `report_command` pass the program check (no path in a `rw` mount of any
+    profile). SKIP when neither is set."""
+    name = "23-host-commands"
+    try:
+        cfg = paths.load_config()
+    except paths.ConfigError as e:
+        return Result("FAIL", name, f"config.toml: {e}")
+    keys = [(k, getattr(cfg, k)) for k in hostcmd.KEYS if getattr(cfg, k) is not None]
+    if not keys:
+        return Result("SKIP", name, "no fire_command and no report_command set")
+    mounts = hostcmd.rw_mounts()  # one read of each profile file for both keys
+    bad: list[str] = []
+    good: list[str] = []
+    for key, argv in keys:
+        if why := hostcmd.check(argv, mounts):
+            bad.append(f"{key}: {why}")
+        else:
+            good.append(f"{key} is outside every rw mount")
     return Result("FAIL" if bad else "PASS", name, "; ".join(bad or good))

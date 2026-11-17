@@ -898,6 +898,75 @@ third-party router.
   the hook runs after the notify post; then the one rewrite and the one
   history line carry both fields. With the hook unset: no `hook` field, no
   process.
+- Program check (fire hook and `report_command`, §2.8). The host runs these
+  commands with the rights of the user, so a box must not be able to change
+  the code that they start. One function (`hostcmd.check`) does the check
+  at every place below. It refuses the command when a path of the command
+  is in a `rw` mount of any profile, not only of the profile that fires.
+  - Paths of the command: the program (the first word); each word of the
+    `#!` line of the program (the first 256 bytes, read only from a regular
+    file); each other word of the command. For a word `-x=VALUE` or
+    `--name=VALUE`, VALUE is a path too. A word is read as a path: an
+    absolute word as it is, `~` and `~/` expanded, any other word relative
+    to `/` (the working directory of the command). So a script for an
+    interpreter and a folder given to a path option (for example
+    `--directory D` before `-m`) are checked. A path is checked also when
+    it does not exist, because a box can make a missing file in its mount.
+    A word that is not a path (an option, a module name) gives a path such
+    as `/-m` that no mount holds.
+  - Mounts: each `[[mount]]` whose `mode` is not `ro`, in each profile file
+    that the CLI lists (`profiles/*.toml`, the same list as `agentbox ls`;
+    files in a subfolder such as `retired/` and names such as
+    `x.toml.bak-1` are not profiles and are not read). The check reads the
+    TOML only, not the full schema: a profile that fails another schema
+    rule still counts. The mount path gets `~` and `~/` expanded, then the
+    realpath (as `code_mount_problem`).
+  - Rule: the check follows the lookup of each path one name at a time,
+    through each symlink. It refuses when the final realpath, or a real
+    folder that holds a name on the way (each folder of the path and the
+    folder of each symlink), is the same as or inside the realpath of a
+    `rw` mount. So these refuse: a program in a mount; a program whose
+    realpath is in a mount; a symlink in a mount, also one that points out
+    of the mount; a mount that is a parent of the program's folder; a
+    `rw` mount inside a `ro` mount when the path is in the `rw` one. A
+    mount below a folder of the path that does not hold the path is
+    allowed (for example a `ro` repository with a `rw` data folder). The
+    check does not stop at folders that only root can write: no `rw`
+    mount can be `/`, `/Users`, `/home`, or `$HOME` (§2.3), so these never
+    match. On macOS the compare ignores case.
+  - Cannot check: a profile file that cannot be read or is not valid
+    TOML, a mount entry that has no string `host`, a `~user` or relative
+    `host`, more than 40 symlinks in a lookup, a program that is not an
+    absolute path, or a profiles folder that cannot be listed. Then the
+    command is refused and the reason names the cause. Reason: a box that
+    started before the file changed keeps its mounts, and agentbox cannot
+    see them in a broken file.
+  - Not covered (the owner's responsibility): files that the program loads
+    at run time from other places (imports, modules on `PYTHONPATH`, config
+    files, a program that `env` or a shell finds on `PATH`, the `#!` line
+    of an interpreter that is itself a script); a path inside a word in
+    another form (`-I/path`, `a:b`); a hard link to
+    the program inside a mount (a box cannot make one to a file outside its
+    mounts); a box that still runs with mounts from a profile file that was
+    deleted or changed after it started. Keep the program and all that it
+    loads outside every `rw` mount.
+  - Reason text: one line, `rw mount of profile <name> (<host>) holds
+    <path> (<what>)` or `cannot check: <cause>`, plus `(and N more)` when
+    there are more; control, format, and line separator characters shown
+    as `\xNN` or `\uNNNN`; at most 300 characters. The profile name comes
+    first and the count is never cut, so a long path cannot hide them.
+  - At each fire: the check runs just before the hook, only when
+    `fire_command` is set (cost: one read of each profile file, no cache).
+    Refused: the hook does not run; `hook` in `last.json` (or
+    `skipped.json`) and in the history line is `"error: refused: <reason>"`;
+    one line in the job log; `schedule ls` and `run-now` show it as for
+    other hook failures. The outcome and the exit code of the fire do not
+    change. The Slack notification does not show it: the post is sent
+    before the hook and never holds the hook result.
+  - `schedule add` and `schedule edit` print one warning when the check
+    refuses `fire_command`. The job is still added or changed.
+  - `up` and session start do not run the check (no cost there).
+  - Doctor 23 (§4) runs the check for both keys.
 - The box does not need to run between jobs.
 - Each fire records how it started, as `trigger` in `last.json` and
   `history.jsonl`: `"schedule"` (launchd or cron) or `"run-now"`.
@@ -1159,7 +1228,14 @@ Missed causes, in this order (first match wins):
     `paths.py` (no import of `report_outputs` there; the registry asserts
     that its names equal that tuple). Default `slack`.
   - `report_command`: split with `shlex.split`; the first word must be an
-    absolute path.
+    absolute path. The program check of §2.7 applies. With `--post` and
+    `command` in `report_outputs`, when the check refuses the command, the
+    command does not run. The report then has the line `report_command
+    not run: <reason>` after the summary (text and Slack forms; JSON key
+    `host_notes`). The other outputs deliver as usual, and the exit code
+    is 0. When `command` is the only output, nothing is delivered: the
+    report fails (exit 1) with that reason. The `command` output also does
+    the check itself before it runs the command.
   - `report_investigator`: a profile name.
 - `--post` with `slack` and no `notify_webhook_secret`: the report fails
   (exit 1) and prints the FAILED line to stdout.
@@ -1576,7 +1652,8 @@ the existing Keychain backend, for any directory with a manifest.
 ```text
 cli/agentbox/          host CLI (stdlib), pyproject.toml
                        fleet.py (§2.8 report facts), report_outputs.py (§2.8 outputs)
-                       firehook.py (§2.7 fire hook), pyupdate.py and updatelock.py (§2.9)
+                       firehook.py (§2.7 fire hook), hostcmd.py (§2.7 program check)
+                       pyupdate.py and updatelock.py (§2.9)
                        prune.py (§2.10 image pruning), stack.py (§2.11 stack secrets)
 images/agent/          Dockerfile, entrypoint, with-secrets, managed-mcp.json, versions.env
 images/egress/         squid.conf template
@@ -1659,6 +1736,13 @@ runs once the repo has a GitHub remote — until then Linux is untested). Every
     `report_investigator` is set, the investigator profile passes the
     safety check; when the report job is installed, it is loaded (or in the
     crontab). SKIP when neither applies.
+23. Host commands (host-level, once per `doctor` call, §2.7): `fire_command`
+    and `report_command` pass the program check. FAIL names the key, the
+    path, the profile, and the mount, or why the check cannot run. PASS
+    when each key that is set passes. SKIP when neither key is set. The
+    Python update job does not run 22 or 23: its scratch doctor runs only
+    the box checks (`doctor.full`), so a FAIL of 22 or 23 cannot roll back
+    a pin (§2.9).
 
 ## 5. Phases
 
@@ -1762,6 +1846,7 @@ P6; P7 needs P3.
 - w1: host processes (§2.3): every host process that the CLI starts runs with the working directory `/`; host git also runs without inherited repository variables. Host-side; no box isolation change.
 - d1: `agentbox denied` (§2.2): a log line that cannot be parsed is skipped and counted, never an error; a host is offered for `allow` only as a plain ASCII host name with no leading `.`. Host-side; no box isolation change.
 - p2: image pruning (§2.10, §2.3, §2.8, §2.9): every update and the daily patch job remove superseded agentbox images (keep current and one previous, and any image a container uses) and build cache unused for 24 h; `update --prune`; freed space in the record, the applied post and the fleet report. After the 2026-10-28 full Docker disk (containerized-006). Host-side; no box isolation change.
+- h2: program check for the fire hook and `report_command` (§2.7, §2.8, §4): the host does not run either command when a path of it is in a `rw` mount of any profile; doctor 23. Host-side; closes a gap where a box could change code that the host runs; no box change.
 
 ## 9. Usability balance (architect, post-review)
 

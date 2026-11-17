@@ -1162,6 +1162,16 @@ run for 30 seconds (5 seconds when the fire was terminated). Then the CLI
 sends SIGKILL to its process group. The CLI also stops any process that the
 command leaves running.
 
+Keep the program, its folder, and each file in the command line outside
+every `rw` mount of every profile. A box can change files in its `rw`
+mounts, and the host runs the hook with your rights. When a path of the
+command is in such a mount, or a profile file cannot be read, the hook does
+not run: `schedule ls` shows `warning: fire hook failed: refused: <reason>`,
+and `agentbox doctor` check 23 fails. The fire itself is not changed. The
+same rule applies to `report_command`; the fleet report then shows
+`report_command not run: <reason>`. The check does not see the files that the
+program loads (modules, config files). Keep those outside `rw` mounts too.
+
 A consumer reads the payload from stdin and treats `detail` and `message` as
 data. They can hold text that the agent in the box chose:
 

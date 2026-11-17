@@ -12,7 +12,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import notify, paths, prune, schedule
+from . import hostcmd, notify, paths, prune, schedule
 from .fleet import NOT_UNDERSTOOD, Fire, Report, hhmm, label, parse_dt
 
 MAX_PROBLEM_LINES = 20
@@ -186,6 +186,7 @@ def every_lines(report: Report) -> list[str]:
 def render_text(report: Report, slack: bool = False) -> str:
     """The text form. Slack: no interval-job lines, and `&`, `<`, `>` escaped."""
     entries = [(summary(report), False)]
+    entries += [(x, False) for x in report.host_notes]  # not a problem line: no count changes
     probs = problem_entries(report)
     entries += probs[:MAX_PROBLEM_LINES]
     if len(probs) > MAX_PROBLEM_LINES:
@@ -226,10 +227,20 @@ def deliver_slack(text: str, cfg: paths.Config) -> None:
         raise OutputError(f"slack: {notify.reason(e, url)}") from None
 
 
+def command_refusal(cfg: paths.Config) -> str | None:
+    """`report_command not run: <reason>` when the program check (PLAN §2.7)
+    refuses report_command, else None."""
+    why = hostcmd.check(cfg.report_command or ())
+    return f"report_command not run: {why}" if why else None
+
+
 def deliver_command(text: str, cfg: paths.Config) -> None:
-    """`report_command` with the JSON on stdin: no shell, 60 s limit."""
+    """`report_command` with the JSON on stdin: no shell, 60 s limit. Not run
+    when the program check refuses it."""
     if not cfg.report_command:
         raise OutputError("the command output needs report_command in config.toml")
+    if note := command_refusal(cfg):
+        raise OutputError(note)
     try:
         r = subprocess.run(
             list(cfg.report_command), input=text, text=True, capture_output=True,

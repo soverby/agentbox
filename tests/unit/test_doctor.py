@@ -265,10 +265,47 @@ def test_doctor_command_runs_check_22_once(tmp_path, monkeypatch, capsys):
         calls["22"] += 1
         return doctor.Result("SKIP", "22-report", "nothing installed")
 
+    def c23():
+        calls["23"] += 1
+        return doctor.Result("SKIP", "23-host-commands", "nothing set")
+
+    calls["23"] = 0
     monkeypatch.setattr(doctor, "check_22", c22)
+    monkeypatch.setattr(doctor, "check_23", c23)
     assert cli.main(["doctor", "demo"]) == 0
     out = capsys.readouterr().out.splitlines()
-    assert calls["22"] == 1 and out[-1].startswith("SKIP 22-report")
+    assert calls["22"] == 1 and out[-2].startswith("SKIP 22-report")
+    assert calls["23"] == 1 and out[-1].startswith("SKIP 23-host-commands")
     # a failing 22 makes doctor exit 1
     monkeypatch.setattr(doctor, "check_22", lambda: doctor.Result("FAIL", "22-report", "x"))
     assert cli.main(["doctor", "demo"]) == 1
+    # a failing 23 makes doctor exit 1
+    monkeypatch.setattr(doctor, "check_22", c22)
+    monkeypatch.setattr(doctor, "check_23", lambda: doctor.Result("FAIL", "23-host-commands", "x"))
+    assert cli.main(["doctor", "demo"]) == 1
+
+
+def test_update_scratch_doctor_never_runs_the_host_checks(tmp_path, monkeypatch):
+    """PLAN §4: 22 and 23 are not in doctor.full, so the update job's revert
+    decision (scratch_doctor -> update.apply) can never see their FAIL."""
+    from types import SimpleNamespace
+
+    from agentbox import cli
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("AGENTBOX_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("AGENTBOX_STATE_HOME", str(tmp_path / "state"))
+
+    def boom():
+        raise AssertionError("a host-level check ran in the update path")
+
+    monkeypatch.setattr(doctor, "check_22", boom)
+    monkeypatch.setattr(doctor, "check_23", boom)
+    monkeypatch.setattr(cli, "cmd_init", lambda args: 0)
+    monkeypatch.setattr(boxmod, "load", lambda name: SimpleNamespace(name=name))
+    monkeypatch.setattr(cli, "ensure_up", lambda b: None)
+    monkeypatch.setattr(boxmod, "down", lambda b, volumes=False: None)
+    monkeypatch.setattr(doctor, "full", lambda b, scratch=False: [doctor.Result("PASS", "1")])
+    failed: list[str] = []
+    assert cli.scratch_doctor(failed) is True and failed == []

@@ -2188,3 +2188,121 @@ def test_signal_during_popen_is_deferred_and_the_group_is_killed(hooked, monkeyp
     assert firehook._in_popen is False and firehook._pending is None
     # outside the window the handler still raises
     assert firehook.defer_signal(15) is False
+
+
+# ---------------------------------------------------------------- program check (PLAN §2.7)
+def hook_in_rw_mount(roots, profile="other"):
+    """A profile (not the one that fires) whose rw mount holds the hook script."""
+    pdir = roots / "cfg" / "profiles"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / f"{profile}.toml").write_text(f'[[mount]]\nhost = "{roots}"\nmode = "rw"\n')
+
+
+@pytest.mark.parametrize("rc,status", [(0, "ok"), (3, "failed")])
+def test_refused_hook_does_not_run_and_the_fire_keeps_its_outcome(hooked, capsys, rc, status):
+    from agentbox import hostcmd
+
+    install, out, _ = hooked
+    install("cat > @OUT@/stdin\n")
+    roots = out.parent
+    job = make_job(roots, schedule.Spec(every=60))
+    rd = transcript_run(roots, "boom\n")
+    # control: allowed, the hook runs
+    assert schedule.fire("p1", "daily", lambda *a: (rc, rd), ok_preflight) == rc
+    assert (out / "stdin").exists() and last_of(job)["hook"] == "ok"
+    before = {k: v for k, v in last_of(job).items() if k not in ("start", "end", "hook")}
+    (out / "stdin").unlink()
+    capsys.readouterr()
+    # refused: same outcome and exit code, no hook process, one warning
+    hook_in_rw_mount(roots)
+    assert schedule.fire("p1", "daily", lambda *a: (rc, rd), ok_preflight) == rc
+    assert not (out / "stdin").exists()
+    last = last_of(job)
+    assert {k: v for k, v in last.items() if k not in ("start", "end", "hook")} == before
+    assert last["status"] == status and last["exit_code"] == rc and last["warnings"] == []
+    assert last["hook"].startswith(f"error: refused: rw mount of profile other ({roots}) holds ")
+    assert "\n" not in last["hook"]
+    assert len(last["hook"]) <= len("error: refused: ") + hostcmd.REASON_CAP
+    assert hist_of(job)[-1]["hook"] == last["hook"] and len(hist_of(job)) == 2
+    err = capsys.readouterr().err
+    hook_lines = [x for x in err.splitlines() if " hook: " in x]
+    assert len(hook_lines) == 1 and " hook: error: refused: rw mount of profile other (" in err
+
+
+def test_refused_hook_is_not_in_the_slack_post_and_shows_in_ls(hooked, capsys, monkeypatch):
+    install, out, posts = hooked
+    install("cat > @OUT@/stdin\n", notify=True)
+    roots = out.parent
+    hook_in_rw_mount(roots)
+    job = make_job(roots, schedule.Spec(every=60))
+    rd = transcript_run(roots, "done\n")
+    assert schedule.fire("p1", "daily", lambda *a: (0, rd), ok_preflight) == 0
+    assert len(posts) == 1 and "refused" not in posts[0][1]  # notify is sent before the hook
+    assert last_of(job)["notify"] == "ok" and last_of(job)["hook"].startswith("error: refused: ")
+    monkeypatch.setattr(schedule, "installed", lambda j: "loaded")
+    capsys.readouterr()
+    assert cli.main(["schedule", "ls"]) == 0
+    assert "  warning: fire hook failed: refused: rw mount of profile other (" in (
+        capsys.readouterr().out
+    )
+
+
+def test_refused_hook_for_a_skipped_fire(hooked):
+    import fcntl
+
+    install, out, _ = hooked
+    install("cat > @OUT@/stdin\n")
+    roots = out.parent
+    hook_in_rw_mount(roots)
+    job = make_job(roots, schedule.Spec(every=60))
+    jd = Path(job["dir"])
+    with (jd / "fire.lock").open("a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert schedule.fire("p1", "daily", lambda *a: 1 / 0, ok_preflight) == schedule.RC_SKIPPED
+    assert not (out / "stdin").exists()
+    skipped = json.loads((jd / "skipped.json").read_text())
+    assert skipped["hook"].startswith("error: refused: ") and skipped["status"] == "skipped"
+
+
+def test_unreadable_profile_refuses_the_hook_and_the_fire_still_completes(hooked):
+    install, out, _ = hooked
+    install("cat > @OUT@/stdin\n")
+    roots = out.parent
+    (roots / "cfg" / "profiles").mkdir(parents=True)
+    (roots / "cfg" / "profiles" / "broken.toml").write_text("[[[")
+    job = make_job(roots, schedule.Spec(every=60))
+    rd = transcript_run(roots, "x\n")
+    assert schedule.fire("p1", "daily", lambda *a: (0, rd), ok_preflight) == 0
+    assert not (out / "stdin").exists()
+    assert last_of(job)["hook"] == (
+        "error: refused: cannot check: profile broken cannot be read as TOML"
+    )
+
+
+def test_schedule_add_and_edit_warn_when_the_hook_would_be_refused(roots, cli_env, capsys,
+                                                                     monkeypatch):  # fmt: skip
+    """p1 mounts roots rw (PROFILE), so a hook under roots is refused; the job is fine."""
+    monkeypatch.setattr(schedule, "launchctl", lambda *a: _cp(1 if a[0] == "print" else 0))
+    hook = roots / "hook.sh"
+    hook.write_text("#!/bin/sh\n")
+    hook.chmod(0o700)
+    cfg = roots / "cfg" / "config.toml"
+    cfg.write_text(cfg.read_text() + f'fire_command = "{hook}"\n')
+    pf = str(roots / "prompt.txt")
+    add = ["schedule", "add", "p1", "--name", "c", "--agent", "claude", "--every", "1h",
+           "--prompt-file", pf]  # fmt: skip
+    assert cli.main(add) == 0
+    err = capsys.readouterr().err
+    want = "warning: the fire hook (fire_command) will not run: rw mount of profile p1 ("
+    assert err.count(want) == 1
+    assert (schedule.job_dir("p1", "c") / "job.json").is_file()
+    assert cli.main(["schedule", "edit", "p1", "c", "--timeout", "5m"]) == 0
+    assert capsys.readouterr().err.count(want) == 1
+    # outside every rw mount: no warning
+    safe = roots.parent / f"{roots.name}-safe-hook.sh"
+    safe.write_text("#!/bin/sh\n")
+    cfg.write_text(cfg.read_text().replace(str(hook), str(safe)))
+    assert cli.main(["schedule", "edit", "p1", "c", "--timeout", "6m"]) == 0
+    assert "fire hook" not in capsys.readouterr().err
+    assert cli.main([*add, "--force"]) == 0
+    assert "fire hook" not in capsys.readouterr().err

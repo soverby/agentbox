@@ -10,7 +10,8 @@ The command has a time limit. At the limit, or when a signal or an error
 interrupts the fire, the CLI sends SIGKILL to the command's process group. The
 CLI also kills the group after the command exits, so a hook leaves no
 background process behind. A failure never raises and never changes the exit
-code: the result is "ok" or "error: <reason>".
+code: the result is "ok" or "error: <reason>". The command does not run when
+the program check refuses it (hostcmd.check): "error: refused: <reason>".
 
 `detail` and `message` in the payload are untrusted box output, not scrubbed of
 secret values.
@@ -25,7 +26,7 @@ import signal
 import subprocess
 import threading
 
-from . import notify, paths
+from . import hostcmd, notify, paths
 
 HOOK_ENV = "AGENTBOX_FIRE_HOOK"
 HOOK_LIMIT = 30.0  # seconds
@@ -196,6 +197,9 @@ def fire_hook(
     if cfg.fire_command is None:
         return None
     try:
+        # The program check (PLAN §2.7): a box must not be able to change what runs.
+        if why := hostcmd.check(cfg.fire_command):
+            return f"error: refused: {why}"
         detail = notify.detail_text(outcome, transcript, note)
         payload = build_payload(rec, outcome=outcome, seconds=seconds, detail=detail)
         return run(cfg.fire_command, payload, outcome)

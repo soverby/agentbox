@@ -48,15 +48,25 @@ def refused(path, profile, *words: str) -> str:
 
 
 # ---------------------------------------------------------------- check then open
-def hook(monkeypatch, when, act):
-    """Run `act()` once, just before the open of `when` (a name) by the reader."""
+def hook(monkeypatch, when, act, results: list | None = None):
+    """Run `act()` once, just before the open of `when` (a name) by the reader.
+    `results` gets "ok" or the OSError of that open."""
     real, done = os.open, []
 
     def fake(path, flags, *a, **kw):
-        if not done and os.path.basename(str(path)) == when:
+        first = not done and os.path.basename(str(path)) == when
+        if first:
             done.append(1)
             act()
-        return real(path, flags, *a, **kw)
+        try:
+            fd = real(path, flags, *a, **kw)
+        except OSError as e:
+            if first and results is not None:
+                results.append(e)
+            raise
+        if first and results is not None:
+            results.append("ok")
+        return fd
 
     monkeypatch.setattr(srcfile, "_open", fake)
     return done
@@ -134,9 +144,64 @@ def test_parent_swapped_between_lstat_and_open_is_refused(tree, monkeypatch):
         sub.rename(tree.mnt / "sub.old")
         sub.symlink_to(tree.out, target_is_directory=True)
 
-    done = hook(monkeypatch, "sub", swap)
+    results: list = []
+    done = hook(monkeypatch, "sub", swap, results)
     refused(sub / "canary.txt", tree.prof)
     assert done == [1]
+    # The kernel refused the folder open (O_NOFOLLOW), not the later inode check.
+    assert len(results) == 1 and isinstance(results[0], OSError), results
+
+
+def test_parent_swapped_for_other_folder_is_refused(tree, monkeypatch):
+    """lstat saw the folder `sub`; the agent puts another real folder at that
+    name before the open (no symlink, so O_NOFOLLOW passes). The folder inode
+    differs from the one that was checked: refused, the other file is not read."""
+    sub = tree.mnt / "sub"
+    sub.mkdir()
+    (sub / "p.md").write_bytes(BENIGN)
+    other = tree.mnt / "other"
+    other.mkdir()
+    (other / "p.md").write_bytes(b"other folder\n")
+
+    def swap():
+        sub.rename(tree.mnt / "sub.old")
+        other.rename(sub)
+
+    results: list = []
+    done = hook(monkeypatch, "sub", swap, results)
+    refused(sub / "p.md", tree.prof, "changed while it was read")
+    assert done == [1] and results == ["ok"]
+
+
+def test_size_precheck_refuses_before_any_read(tree, monkeypatch):
+    """fstat shows more than SOURCE_MAX bytes: refused with no read at all."""
+    f = tree.mnt / "big.md"
+    f.write_bytes(b"x" * (schedule.SOURCE_MAX + 1))
+    calls: list = []
+    real = os.read
+    monkeypatch.setattr(srcfile, "_read", lambda fd, n: calls.append(n) or real(fd, n))
+    refused(f, tree.prof, "larger than")
+    assert calls == []
+    (tree.mnt / "small.md").write_bytes(BENIGN)
+    assert srcfile.read(tree.mnt / "small.md", tree.prof).data == BENIGN and calls  # hook live
+
+
+def link_chain(d: Path, n: int, target: Path) -> Path:
+    """n symlinks l0 -> l1 -> ... -> l{n-1} -> target; returns l0."""
+    for i in range(n - 1, -1, -1):
+        (d / f"l{i}").symlink_to(target if i == n - 1 else d / f"l{i + 1}")
+    return d / "l0"
+
+
+def test_symlink_limit_is_max_links(tree):
+    real = tree.out / "real.md"
+    real.write_bytes(BENIGN)
+    ok, bad = tree.out / "ok", tree.out / "bad"
+    ok.mkdir()
+    bad.mkdir()
+    assert srcfile.MAX_LINKS == 40
+    assert srcfile.read(link_chain(ok, 40, real), tree.prof).data == BENIGN
+    refused(link_chain(bad, 41, real), tree.prof, "more than 40 symlinks")
 
 
 def test_run_swap_after_check_sends_nothing(world, monkeypatch):
@@ -354,4 +419,79 @@ def test_fire_refuses_oversize_job_copy(world):
     copy.write_bytes(b"x" * (schedule.SOURCE_MAX + 1))
     with pytest.raises(cli.RunFailed, match="larger than"):
         cli.sched_runner("p1", None, str(copy), None, 60)
+    assert world["seen"]["stdin"] == []
+
+
+# ---------------------------------------------------------------- one-line messages
+FORGED = "nope\nagentbox: run ok, exit 0"
+
+
+def one_line(err: str) -> None:
+    assert err.endswith("\n") and err.count("\n") == 1, repr(err)
+    assert "\r" not in err and "\x1b" not in err, repr(err)
+    assert "\\x0a" in err or "\\x0d" in err or "\\x1b" in err, repr(err)
+
+
+def test_forged_line_in_symlink_target_run(world, capsys):
+    """The reviewer's case: a symlink in the rw mount whose target holds a
+    newline and a fake agentbox line. The refusal is one line."""
+    p = world["mount"] / "p.md"
+    p.symlink_to(FORGED)
+    assert cli.main(["run", "p1", "--agent", "claude", "--prompt-file", str(p)]) == 1
+    one_line(capsys.readouterr().err)
+    assert world["seen"]["stdin"] == []
+
+
+def test_forged_line_in_symlink_target_schedule_add(world, capsys):
+    p = world["mount"] / "job.sh"
+    p.symlink_to(FORGED)
+    add = ["schedule", "add", "p1", "--name", "j", "--every", "1h", "--cmd-file", str(p)]
+    assert cli.main(add) == 1
+    one_line(capsys.readouterr().err)
+    assert not schedule.job_dir("p1", "j").exists()
+
+
+@pytest.mark.parametrize("bad", ["a\rb", "a\x1b[2Jb", "a\tb", "a\u2028b", "a\u202eb"])
+def test_control_chars_in_names_are_shown_escaped(tree, bad):
+    """CR, an escape sequence, tab, a line separator, a bidi override: in a
+    symlink target (missing file) and in a real file name (refused: a control
+    character in the path; format characters are only escaped)."""
+    (tree.mnt / "p.md").symlink_to(bad)
+    msg = refused(tree.mnt / "p.md", tree.prof)
+    assert bad not in msg and msg == srcfile.show(msg) and "\n" not in msg
+    real = tree.mnt / bad
+    real.write_bytes(BENIGN)
+    if "\u202e" in bad:  # not a control character: read, and shown escaped
+        assert srcfile.read(tree.mnt / "p.md", tree.prof).data == BENIGN
+        assert "\\u202e" in srcfile.show(str(real))
+    else:
+        msg = refused(tree.mnt / "p.md", tree.prof, "a control character in the path")
+        assert bad not in msg
+
+
+def test_show_is_bounded_and_single_line():
+    s = srcfile.show("x" * 5000 + "\n" + "y" * 5000)
+    assert len(s) <= srcfile.SHOW_MAX and "\n" not in s and s.startswith("x") and s.endswith("y")
+    assert srcfile.show("plain/path.md") == "plain/path.md"
+    assert srcfile.show("\udcff") == "\\udcff"  # a lone surrogate (undecodable byte)
+
+
+# ---------------------------------------------------------------- trailing slash
+def test_trailing_slash_on_a_file_is_refused(tree):
+    f = tree.out / "file.md"
+    f.write_bytes(BENIGN)
+    refused(str(f) + "/", tree.prof, "not a folder")
+    refused(str(f) + "/.", tree.prof, "not a folder")
+    (tree.out / "ln").symlink_to("file.md/")
+    refused(tree.out / "ln", tree.prof, "not a folder")
+    assert srcfile.read(str(tree.out) + "//file.md", tree.prof).data == BENIGN
+
+
+def test_trailing_slash_through_the_cli_is_refused(world, capsys):
+    f = world["outside"] / "file.md"
+    f.write_bytes(BENIGN)
+    assert cli.main(["run", "p1", "--cmd-file", str(f) + "/"]) == 1
+    assert "not a folder" in capsys.readouterr().err
+    add = ["schedule", "add", "p1", "--name", "j", "--every", "1h", "--cmd-file", str(f) + "/"]
+    assert cli.main(add) == 1
     assert world["seen"]["stdin"] == []

@@ -284,9 +284,10 @@ def cmd_run(args) -> int:
     b = boxmod.load(args.profile)
     timeout = schedule.parse_timeout(args.timeout) if args.timeout else None
     if cmd_file is not None:
-        rc, rd = run_headless(b, None, Path(cmd_file), None, os.getcwd(), timeout=timeout)
+        # The path as typed (a str): Path() would drop a trailing slash.
+        rc, rd = run_headless(b, None, cmd_file, None, os.getcwd(), timeout=timeout)
     else:
-        rc, rd = run_headless(b, args.agent, Path(args.prompt_file), args.model, os.getcwd(),
+        rc, rd = run_headless(b, args.agent, args.prompt_file, args.model, os.getcwd(),
                               timeout=timeout)  # fmt: skip
     print(term.clean(f"run: {rd} (exit {rc})"))
     return rc
@@ -313,10 +314,11 @@ def read_job_file(path: Path | str, prof, what: str) -> srcfile.Source:
     try:
         src = srcfile.read(path, prof)
     except srcfile.SourceError as e:
-        raise CliError(f"cannot read {what} file {path}: {e}") from None
+        raise CliError(f"cannot read {what} file {srcfile.show(path)}: {e}") from None
     if src.rw_mount is not None:
         err(
-            f"warning: the {what} file {src.path} is in the rw mount {src.rw_mount}: "
+            f"warning: the {what} file {srcfile.show(src.path)} is in the rw mount "
+            f"{srcfile.show(src.rw_mount)}: "
             "the agent in the box can change its text"
         )
     return src
@@ -325,7 +327,7 @@ def read_job_file(path: Path | str, prof, what: str) -> srcfile.Source:
 def run_headless(
     b: boxmod.Box,
     agent: str | None,
-    prompt_file: Path,
+    prompt_file: Path | str,
     model: str | None,
     host_dir: str,
     made: list[Path] | None = None,

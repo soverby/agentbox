@@ -486,8 +486,10 @@ agentbox does not solve these risks. It documents them.
     host read another file. A schedule keeps the copy that it took; `schedule
     ls` warns when the source changes. The mount rule uses only the `rw`
     mounts of the profile that you name: a file in a `rw` mount of another
-    profile counts as outside every mount. Keep prompt and command files
-    outside `rw` mounts.
+    profile counts as outside every mount. So the agent of that other
+    profile can make the file a symlink, and the reader follows it to any
+    host file that you can read and sends that file into the box that you
+    named. Keep prompt and command files outside `rw` mounts.
 
 ## Supply chain
 

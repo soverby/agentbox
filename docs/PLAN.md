@@ -364,10 +364,14 @@ of these (`cli/agentbox/srcfile.py`):
   in its run folder.
 - Walk. The reader resolves the path itself, one name at a time, from `/`. A
   relative path starts at the current folder. For each folder it holds an
-  open descriptor (`openat` with `O_DIRECTORY | O_NOFOLLOW`; on macOS also
-  `O_SEARCH`). It reads each symlink with `readlinkat` and follows the target
+  open descriptor (`openat` with `O_DIRECTORY | O_NOFOLLOW`, plus
+  `O_SEARCH` where Python has it: macOS, and musl Linux, where it equals
+  `O_PATH`). It reads each symlink with `readlinkat` and follows the target
   in the same walk, at most 40 symlinks. A `..` goes back to the folder that
-  the walk came from.
+  the walk came from. A name followed by `/` or `/.` must be a folder, so
+  `file.md/` is refused (the kernel also answers `ENOTDIR`). A resolved path
+  with a control character (newline, CR, tab, ESC, C1) is refused: the CLI
+  shows `source` and `prompt_file` as text later.
 - The file. `lstat` in its folder must show a regular file: a FIFO, device,
   socket, or folder is refused before any open. Then one `open`
   (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`) relative to the folder descriptor.
@@ -395,14 +399,18 @@ of these (`cli/agentbox/srcfile.py`):
   kernel: the agent cannot move a folder from a `rw` mount to a place outside
   it (it cannot name such a place, and a rename across a mount boundary
   fails). (2) A hard link shares the inode of its target; the agent cannot
-  make a link to a file outside its mounts. (3) On Linux the folder open
-  needs read permission, so a folder that the user can search but not read
-  is refused. (4) Only the `rw` mounts of the profile that the command names
+  make a link to a file outside its mounts. (3) Without `O_SEARCH` (glibc
+  Linux) the folder open needs read permission, so a folder that the user
+  can search but not read is refused there. (4) Only the `rw` mounts of the profile that the command names
   count. A file in a `rw` mount of another profile is outside every mount
   for this rule.
 - A refusal is one line on stderr and exit 1: `cannot read prompt file <path>:
   <reason>` (or `command file`). Nothing goes to the box and nothing is
-  stored.
+  stored. Names in the message (path names and symlink targets) can come from
+  the agent: the reader shows each one as one line, with every control,
+  format, and line separator character as a visible escape, and cuts it at
+  240 characters. A fire writes the same line to the job log, `last.json`,
+  the notification, and the hook payload.
 - A file in a `rw` mount that passes the rule gives a warning: the agent can
   change its text. It is not refused, so jobs whose source is a plain file
   in a `rw` mount keep working.

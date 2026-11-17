@@ -8,6 +8,7 @@ The agent chooses the URL that squid logs. No line may make `denied.parse` or
 import argparse
 import random
 import re
+import time
 import types
 
 import pytest
@@ -229,3 +230,22 @@ def test_cmd_denied_survives_p5_lines(fake_box, capsys, as_json):
     assert secret_marker not in err and "＠evil" not in err  # the count only
     assert "good.example.net" in out
     assert secret_marker not in out
+
+
+def test_unparsable_lines_parse_in_bounded_time(tmp_path):
+    """2 MB of lines that each take the skip path (urlsplit raises, or a
+    full-width '@' fails the NFKC check) parse well under 10 s. A change that
+    makes the per-line work unbounded fails here (measured: 16 MB in ~2 s)."""
+    bad = [line("GET", "http://a[b/" + "x" * 150), line("GET", "http://u＠" + "y" * 150 + "/")]
+    log = tmp_path / "egress.log"
+    data, size = [], 0
+    while size < 2 * 1024 * 1024:
+        ln = bad[len(data) % 2] + "\n"
+        data.append(ln)
+        size += len(ln.encode())
+    log.write_text("".join(data))
+    t0 = time.monotonic()
+    items, stats = run(denied.tail_lines(log))
+    elapsed = time.monotonic() - t0
+    assert items == [] and stats["skipped"] == len(data)
+    assert elapsed < 10.0, f"{len(data)} lines took {elapsed:.1f} s"

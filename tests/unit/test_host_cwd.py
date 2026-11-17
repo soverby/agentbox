@@ -181,7 +181,8 @@ def test_checker_accepts_safe_code(src):
 
 def test_checker_flags_stale_exception():
     src = "import subprocess\ndef run_headless():\n    subprocess.Popen(['x'], cwd='/')\n"
-    found, seen = problems("cli.py", src)
+    allowed = {("cli.py", "run_headless"): "stale on purpose"}
+    found, seen = problems("cli.py", src, no_cwd_ok=allowed)
     assert seen == {("cli.py", "run_headless")}
     assert found and "remove the NO_CWD_OK entry" in found[0]
 

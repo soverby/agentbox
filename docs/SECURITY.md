@@ -262,7 +262,9 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
   an item in the agentbox namespace: not `_shared`, not a profile (this
   includes the 1Password service-account token), and not a stack item. The
   check covers every ref form (`keychain:`, `op://`, `env:`) under every
-  backend, and it ignores case. The notification webhook is refused.
+  backend, and it ignores case. One limit: the check does not recognise an
+  `op://` ref that names the item by its 1Password ID. The notification
+  webhook is refused.
 - Limits of stack secrets. An agent that can write the stack directory (a
   stack directory in a `rw` mount) can do these things at the next
   `stack run`:

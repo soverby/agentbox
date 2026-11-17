@@ -504,3 +504,37 @@ def test_mode_that_only_looks_like_ro_counts_as_writable(w, mode):
     p = prog(w / "proj" / "hook")
     profile(w, "x", (str(w / "proj"), mode))
     assert "rw mount of profile x (" in allp([p])
+
+
+def test_profile_fifo_is_never_opened_and_a_swap_after_stat_does_not_block(w, monkeypatch):
+    """Three layers: stat before open (a FIFO is never opened), a non-blocking
+    open, and fstat after open (an entry swapped for a FIFO after the stat)."""
+    import threading
+
+    fifo = w / "cfg" / "profiles" / "f.toml"
+    os.mkfifo(fifo)
+    real_open, real_stat = os.open, os.stat
+    opened = []
+    monkeypatch.setattr(
+        os, "open", lambda p, fl, *a, **k: opened.append(p) or real_open(p, fl, *a, **k)
+    )
+    with pytest.raises(hostcmd.CannotCheck, match="is not a regular file"):
+        hostcmd.read_profile(fifo)
+    assert opened == []  # layer 1: never opened
+    regular = real_stat(prog(w / "plain.toml", ""))  # stat says "regular": a swap after it
+    monkeypatch.setattr(
+        os, "stat", lambda p, *a, **k: regular if str(p) == str(fifo) else real_stat(p, *a, **k)
+    )
+    got = []
+
+    def run():
+        try:
+            hostcmd.read_profile(fifo)
+            got.append("read")
+        except hostcmd.CannotCheck as e:
+            got.append(str(e))
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(10)  # layer 2: the open does not block; layer 3: fstat refuses
+    assert got == ["is not a regular file"] and opened == [fifo]

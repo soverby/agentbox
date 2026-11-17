@@ -2310,6 +2310,9 @@ P6_VARIANTS = {
 }
 
 
+P6_REFRESH_WAIT = 150  # the first poll plus two 60 s refresh intervals, plus margin
+
+
 def probe_p6(run: Run, a: argparse.Namespace) -> dict:
     p = run.project("P6")
     nets = {"internal": internal_net(p), "external": harness_net(p, "external")}
@@ -2357,7 +2360,14 @@ def probe_p6(run: Run, a: argparse.Namespace) -> dict:
                 r.get("event") == "refresh" for r in jsonl(ctx.gate_logs / "ollama-gate.log")
             )
 
-        p.wait("gate refresh", refreshed, 60)
+        # The gate polls the upstream once at start, then every GATE_REFRESH
+        # (default 60 s; the production value is kept). If fake-ollama is not
+        # listening yet at the first poll, the next refresh comes ~60 s later.
+        p.wait("gate refresh", refreshed, P6_REFRESH_WAIT)
+        out["gate_events_before_refresh"] = [
+            {k: r.get(k) for k in ("ts", "event", "error") if k in r}
+            for r in jsonl(ctx.gate_logs / "ollama-gate.log")
+        ][:10]
         res = p.agent("http", {"host": "ollama-gate", "port": compose.GATE_PORT, "requests": reqs})[
             "results"
         ]
@@ -2470,7 +2480,7 @@ def preflight(run: Run) -> dict:
 LAUNCHAGENTS = Path.home() / "Library" / "LaunchAgents"
 SCHEDULE_MARGIN_S = 300
 # Expected seconds per probe (measured on the review host, rounded up).
-PROBE_SECONDS = {"P2": 60, "P3": 180, "P4": 90, "P5": 180, "P6": 90}
+PROBE_SECONDS = {"P2": 60, "P3": 180, "P4": 90, "P5": 180, "P6": 210}
 
 
 def expected_seconds(probes: list[str], a: argparse.Namespace) -> int:

@@ -245,7 +245,15 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
   only in the environment of the command that you name, with no shell. They
   are never a file, never in argv, and never in output; errors are scrubbed
   of the value. The scope `agentbox/_stack/<name>` is separate from every
-  profile and from `_shared`, and the notification webhook is refused. No box
+  profile and from `_shared`. An explicit `ref` in the manifest cannot name
+  an item in the agentbox namespace: not `_shared`, not a profile (this
+  includes the 1Password service-account token), and not a stack. The check
+  covers every ref form (`keychain:`, `op://`, `env:`) under every backend,
+  and it ignores case. The notification webhook is refused. An explicit ref
+  can still name an item outside the namespace. An agent that can write the
+  manifest (a stack directory in a `rw` mount) can name such an item, and
+  the next `stack run` gives its value to the command. Do not put a stack
+  directory in a `rw` mount, or read the manifest before `stack run`. No box
   and no new network path is involved.
 - Per-box random tokens (router master key, `MCP_GATEWAY_TOKEN`) and the
   HMAC key for the secret-set label are 0600 files in the state directory.

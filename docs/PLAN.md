@@ -1366,12 +1366,38 @@ the existing Keychain backend, for any directory with a manifest.
   under DIR (not above it).
 - Scope `_stack/<name>`: items `agentbox/_stack/<name>/<NAME>`, owned
   (base64 envelope, §2.4). It is distinct from every profile scope and from
-  `_shared`; a stack cannot read a profile's or the shared items by default
-  ref. The reserved-name list of §2.4 applies to the manifest, plus
+  `_shared`; a stack cannot read a profile's or the shared items, by default
+  ref or by explicit ref (next item). The reserved-name list of §2.4 applies to the manifest, plus
   `COMPOSE_*` and `DOCKER_*` (any case: they would steer compose or the
   docker client in the command `stack run` execs), and
   `notify_webhook_secret` is refused by the same `collect` rule (compared by
   item key).
+- Explicit refs and the agentbox namespace: the manifest is in a project
+  directory. An agent can write it when that directory is in a `rw` mount,
+  or a cloned repository can bring it. So an explicit `ref` must not name an
+  item in the namespace of the configured `secret_prefix`. The check looks
+  at the item, not at the configured backend: every ref form is checked
+  under every backend.
+  - `keychain:<service>`: refused when the service starts with
+    `<prefix>/`.
+  - `op://<vault>/<item>/<field>`: refused when the item starts with
+    `<prefix>-` (the op form of every scope, §2.4), in any vault. `%XX` in
+    the item is decoded first.
+  - `env:<VAR>`: refused when the variable starts with the env form of
+    `<prefix>/` (`AGENTBOX_` for `agentbox`).
+  - The compare uses NFKC and ignores case. It can refuse more than the
+    store would match, never less.
+  This covers `_shared`, every profile (also a profile that does not exist
+  yet), the op service-account token item (a Keychain item in the profile
+  scope), and the scopes of all stacks. Another stack's scope is refused:
+  each stack directory is a separate trust unit, and one manifest must not
+  read the items of another stack. The stack's own scope is also refused as
+  an explicit ref: the default ref (`NAME = {}`) already names it, and one
+  rule with no exception has no gap where two names map to one item (the
+  `env:` form maps `-`, `.` and `/` to `_`). A ref outside the namespace
+  (for example `keychain:massive-api-key`) loads as before. The webhook
+  refusal comes first and keeps its own message. Limit: an `op://` ref that
+  names the item by its 1Password ID, not by its name, is not recognised.
 - Commands (§2.3 table):
   - `agentbox secret set|rm --stack <name> <NAME> [--stdin]`: the stack
     scope for the existing secret commands. `secret ls --stack <name>`
@@ -1613,6 +1639,7 @@ P6; P7 needs P3.
 - h1: fire hook (`fire_command`, §2.7): a host command gets each fire's outcome as JSON on stdin, for external triage. Host-side, owner-configured, no box change, no new network path; agentbox adds no secret to the payload (`detail` and `message` are unscrubbed box output, §2.7).
 - p1: Python line and patch updates (§2.9, §2.1, §2.3): `PYTHON_LINE`, daily `update --python-patch` host job with Slack posts, uv coupling, `--python-line` with an offline lock check. After the 1.1.1 regression (3.15). Host-side; no box isolation change.
 - s1: stack secrets (§2.11, §2.3): `agentbox stack ls|run` and `secret --stack`: Keychain secrets for plain Compose stacks on the host, delivered through Compose `environment:` secrets, never a file. For containerized-010 (finance-030). Host-side; no box isolation change.
+- s2: stack manifest refs (§2.11): an explicit `ref` in a manifest must not name an item in the agentbox namespace (`_shared`, any profile, any stack), in any ref form, under any backend. Host-side; no box isolation change.
 - p2: image pruning (§2.10, §2.3, §2.8, §2.9): every update and the daily patch job remove superseded agentbox images (keep current and one previous, and any image a container uses) and build cache unused for 24 h; `update --prune`; freed space in the record, the applied post and the fleet report. After the 2026-10-28 full Docker disk (containerized-006). Host-side; no box isolation change.
 
 ## 9. Usability balance (architect, post-review)

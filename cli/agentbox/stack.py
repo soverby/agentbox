@@ -14,8 +14,10 @@ import re
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote
 
 from . import secretstore
 from .delivery import item_key, webhook_item
@@ -69,6 +71,36 @@ def default_ref(cfg: Config, stack: str, name: str) -> str:
     if cfg.secret_backend == "op":
         return secretstore.default_ref(cfg, f"_stack-{stack}", name)
     return secretstore.default_ref(cfg, scope(stack), name)
+
+
+def _fold(text: str) -> str:
+    """NFKC and case fold: compare item names more loosely than any store does."""
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def namespace_problem(cfg: Config, ref: str) -> str | None:
+    """PLAN §2.11: an explicit manifest ref must not name an item in the
+    agentbox namespace of `cfg.secret_prefix` (any scope: _shared, a profile,
+    a stack), in any ref form, whatever the configured backend."""
+    prefix = cfg.secret_prefix
+    if ref.startswith("keychain:"):
+        key, ns, shown = ref[len("keychain:") :], f"{prefix}/", f"keychain:{prefix}/..."
+    elif ref.startswith("op://"):
+        parts = ref[len("op://") :].split("/")
+        key = unquote(parts[1]) if len(parts) > 1 else ""
+        ns, shown = f"{prefix}-", f"op://<vault>/{prefix}-..."
+    elif ref.startswith("env:"):
+        ns = secretstore._env_var(f"{prefix}/")
+        key, shown = ref[len("env:") :], f"env:{ns}..."
+    else:
+        return None
+    if not _fold(key).startswith(_fold(ns)):
+        return None
+    return (
+        f"names an item in the agentbox secret namespace ({shown}); a manifest may not "
+        "read the shared, profile or stack items by explicit ref. Use NAME = {} for this "
+        "stack's own item, or a ref outside the namespace"
+    )
 
 
 def _is_under(path: Path, root: Path) -> bool:
@@ -163,6 +195,9 @@ def load(directory: str | Path, cfg: Config) -> Stack:
             bad(key, "points at the notification webhook (notify_webhook_secret = "
                 f"{cfg.notify_webhook_secret!r}), which stays on the host; "
                 "use another item")  # fmt: skip
+            continue
+        if explicit and (msg := namespace_problem(cfg, ref)):
+            bad(f"{key}.ref", msg)
             continue
         entries.append(Entry(sname, ref, explicit))
     if problems:

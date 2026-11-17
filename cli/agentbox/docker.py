@@ -99,14 +99,16 @@ def run(
     capture: bool = True,
     timeout: float | None = None,
     env: dict | None = None,
-    cwd: str | Path | None = None,
+    cwd: str | Path = "/",
     max_capture: int = MAX_CAPTURE,
 ) -> subprocess.CompletedProcess:
     """Run a command. Captured output is capped at `max_capture` bytes per
     stream (over the cap: the command is killed, rc 125); a timeout kills it
     (rc 124) instead of raising. No input: stdin is /dev/null (inheriting it
     let `docker compose exec -T` during `up` swallow the stdin of the session
-    command that follows)."""
+    command that follows). The working directory is `/` unless a caller names
+    another (PLAN §2.3): no box can write it, so no host tool finds a planted
+    `.git` or other per-directory config there."""
     if capture:
         r = _run_capped(args, input, timeout, env, cwd, max_capture)
     else:

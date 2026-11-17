@@ -242,7 +242,7 @@ def session(b: boxmod.Box, cmd: list[str], env: dict[str, str] | None = None) ->
         snap = b.state / "hostscan" / f"session-{os.getpid()}-{secrets.token_hex(4)}.json"
         host_scan_start(b, snap)
         try:
-            return subprocess.call(argv)
+            return subprocess.call(argv, cwd="/")  # PLAN §2.3: never a box-writable cwd
         finally:
             changes, incomplete = host_scan_end(b, snap)
             if msg := hostscan.report(changes, incomplete):
@@ -400,7 +400,7 @@ def run_headless(
                 stdin.flush()
                 stdin.seek(0)
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        stdin=stdin)  # fmt: skip
+                                        stdin=stdin, cwd="/")  # fmt: skip
                 copier = threading.Thread(target=runsmod.copy_capped, args=(proc.stdout, t),
                                           daemon=True)  # fmt: skip
                 copier.start()
@@ -527,6 +527,9 @@ def cmd_denied(args) -> int:
             f"{denied.MAX_HOSTS} hosts not listed",
             file=sys.stderr,
         )
+    if stats.get("skipped"):  # the count only, never the line (PLAN §2.2)
+        print(f"note: {stats['skipped']} denied log line(s) could not be parsed; skipped",
+              file=sys.stderr)  # fmt: skip
     if args.json:
         print(json.dumps([d.as_json() for d in items], indent=1))
         return 0

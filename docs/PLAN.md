@@ -209,7 +209,8 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
   non-root user protects system paths (doctor 16).
 - `/home/agent` is a per-profile named volume (logins, caches, config).
 - Git setup at `up`: the CLI copies host `user.name`/`user.email` into the
-  box `~/.gitconfig`, sets `url."https://github.com/".insteadOf
+  box `~/.gitconfig` (host git runs from `/`, §2.3), sets
+  `url."https://github.com/".insteadOf
   git@github.com:` (port 22 is blocked), and runs `gh auth setup-git` so
   `git push` uses `GH_TOKEN`.
 - The container runs `sleep infinity` under `init`. All agent processes start
@@ -266,6 +267,19 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
 - A blocked domain is fixed in one command: `agentbox denied` lists recent
   denials from the log and offers to allow each; `agentbox allow <domain>`
   adds it to the profile and reloads squid.
+- The agent controls the URL that squid logs. So `agentbox denied` treats
+  each log line as hostile input:
+  - No log line can make it fail. A denied line from the agent that it
+    cannot parse (a URL that the URL parser refuses, a bad time stamp, any
+    other error) is skipped and counted. The command prints only the count
+    of skipped lines, never the line.
+  - It offers a host for `allow` only when the host is a plain host name
+    as the agent sent it: ASCII only (no case folding of non-ASCII
+    letters), no leading `.` (that is a wildcard entry for squid), and
+    valid by the allowlist rules (labels `a-z0-9-` of 1 to 63 characters,
+    at least two labels, at most 253 characters, no wildcard, control
+    character, IP literal or local name). A host that the log width cap may
+    have cut is not offered. Other hosts are listed with the reason.
 
 ### 2.3 Host CLI (`cli/agentbox/`, Python stdlib only, host Python ≥ 3.11)
 
@@ -275,6 +289,35 @@ installed from). Profiles live in
 `~/.config/agentbox/profiles/<name>.toml`; state (generated config, logs,
 transcripts) in `~/.local/state/agentbox/<name>/`. The CLI works from any
 directory.
+
+Host processes: the CLI starts every host process (`git`, `docker`,
+`docker compose`, `security`, `op`, `gh`, `launchctl`, `crontab`, `open`,
+`sysctl`, `pmset`, the fire hook, `report_command`, a command job) with the
+working directory `/`. A session usually starts in a `rw` mount, and the
+agent can write that folder. The rule: no host process starts in a folder
+that a box can write. A tool that looks for files in its working directory
+then finds what the agent planted there. Host git does repository
+discovery from it (a `.git` file with `gitdir:` points git at any path; a
+config line that git cannot parse makes it fail), and other tools look up
+per-directory config. No box can write `/`. `docker.run` uses `/` as its
+default. (`docker compose` with an absolute `-f` reads `.env` from the
+project directory, the directory of the first `-f` file, not from the
+working directory.)
+
+- Host `git config --global --get` (the git identity at `up`) also runs
+  without the inherited variables that point git at a repository
+  (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`,
+  `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_NAMESPACE`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`), and with
+  `GIT_CEILING_DIRECTORIES=/`. A `GIT_DIR` that points into a mount makes
+  git read that config also from `/`. The ceiling is a second layer: from
+  `/` git has no parent to search.
+- Paths that the CLI gives to these processes are absolute.
+  `AGENTBOX_REPO`, `AGENTBOX_CONFIG_HOME` and `AGENTBOX_STATE_HOME` are
+  made absolute against the start directory when the CLI reads them.
+- Exception: `stack run` execs the owner's command in the stack directory
+  (§2.11): the owner names the directory and the command.
+- A unit test fails when a process call in the CLI does not name `cwd`.
 
 Profile resolution: commands take `[profile]`; if it is omitted, the CLI uses
 the profile whose mount contains the current directory, and starts the agent
@@ -370,8 +413,8 @@ of these (`cli/agentbox/srcfile.py`):
   in the same walk, at most 40 symlinks. A `..` goes back to the folder that
   the walk came from. A name followed by `/` or `/.` must be a folder, so
   `file.md/` is refused (the kernel also answers `ENOTDIR`). A resolved path
-  with a control character (newline, CR, tab, ESC, C1) is refused: the CLI
-  shows `source` and `prompt_file` as text later.
+  with a control character (newline, CR, tab, ESC, C1, U+2028, U+2029) is
+  refused: the CLI shows `source` and `prompt_file` as text later.
 - The file. `lstat` in its folder must show a regular file: a FIFO, device,
   socket, or folder is refused before any open. Then one `open`
   (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`) relative to the folder descriptor.
@@ -1437,12 +1480,42 @@ the existing Keychain backend, for any directory with a manifest.
   under DIR (not above it).
 - Scope `_stack/<name>`: items `agentbox/_stack/<name>/<NAME>`, owned
   (base64 envelope, §2.4). It is distinct from every profile scope and from
-  `_shared`; a stack cannot read a profile's or the shared items by default
-  ref. The reserved-name list of §2.4 applies to the manifest, plus
+  `_shared`; a stack cannot read a profile's or the shared items, by default
+  ref or by explicit ref (next item). The reserved-name list of §2.4 applies to the manifest, plus
   `COMPOSE_*` and `DOCKER_*` (any case: they would steer compose or the
   docker client in the command `stack run` execs), and
   `notify_webhook_secret` is refused by the same `collect` rule (compared by
   item key).
+- Explicit refs and the agentbox namespace: the manifest is in a project
+  directory. An agent can write it when that directory is in a `rw` mount,
+  or a cloned repository can bring it. So an explicit `ref` must not name an
+  item in the namespace of the configured `secret_prefix`. The check looks
+  at the item, not at the configured backend: every ref form is checked
+  under every backend.
+  - `keychain:<service>`: refused when the service starts with
+    `<prefix>/`.
+  - `op://<vault>/<item>/<field>`: refused when the item starts with
+    `<prefix>-` (the op form of every scope, §2.4), in any vault. `%XX` in
+    the item is decoded first.
+  - `env:<VAR>`: refused when the variable starts with the env form of
+    `<prefix>/` (`AGENTBOX_` for `agentbox`).
+  - The compare uses NFKC and ignores case. It can refuse more than the
+    store would match, never less.
+  This covers `_shared`, every profile (also a profile that does not exist
+  yet), the op service-account token item (a Keychain item in the profile
+  scope), and the scopes of all stacks. An explicit ref cannot name the
+  item of another stack. Limit: the manifest also sets `[stack] name`, and
+  the default ref (`NAME = {}`) takes its scope from that name. So a
+  manifest that an agent can write can choose the name of another stack
+  and read that stack's items through default refs. The profile and
+  `_shared` scopes stay out of reach. To bind a stack name to its
+  directory is a separate design change. The stack's own scope is also
+  refused as an explicit ref: the default ref (`NAME = {}`) already names it, and one
+  rule with no exception has no gap where two names map to one item (the
+  `env:` form maps `-`, `.` and `/` to `_`). A ref outside the namespace
+  (for example `keychain:massive-api-key`) loads as before. The webhook
+  refusal comes first and keeps its own message. Limit: an `op://` ref that
+  names the item by its 1Password ID, not by its name, is not recognised.
 - Commands (§2.3 table):
   - `agentbox secret set|rm --stack <name> <NAME> [--stdin]`: the stack
     scope for the existing secret commands. `secret ls --stack <name>`
@@ -1685,6 +1758,9 @@ P6; P7 needs P3.
 - p1: Python line and patch updates (§2.9, §2.1, §2.3): `PYTHON_LINE`, daily `update --python-patch` host job with Slack posts, uv coupling, `--python-line` with an offline lock check. After the 1.1.1 regression (3.15). Host-side; no box isolation change.
 - s1: stack secrets (§2.11, §2.3): `agentbox stack ls|run` and `secret --stack`: Keychain secrets for plain Compose stacks on the host, delivered through Compose `environment:` secrets, never a file. For containerized-010 (finance-030). Host-side; no box isolation change.
 - r6: prompt and command file reader (§2.3, §2.7): one reader for `run`, `schedule add`, `schedule edit`, and the fire's job copy. One walk with folder descriptors, one `O_NOFOLLOW | O_NONBLOCK` open, regular file, 1 MiB cap, the same bytes hashed and sent; a path through a `rw` mount must end in that mount. Host-side; closes a T1 gap; no box change.
+- s2: stack manifest refs (§2.11): an explicit `ref` in a manifest must not name an item in the agentbox namespace (`_shared`, any profile, any stack), in any ref form, under any backend. Host-side; no box isolation change.
+- w1: host processes (§2.3): every host process that the CLI starts runs with the working directory `/`; host git also runs without inherited repository variables. Host-side; no box isolation change.
+- d1: `agentbox denied` (§2.2): a log line that cannot be parsed is skipped and counted, never an error; a host is offered for `allow` only as a plain ASCII host name with no leading `.`. Host-side; no box isolation change.
 - p2: image pruning (§2.10, §2.3, §2.8, §2.9): every update and the daily patch job remove superseded agentbox images (keep current and one previous, and any image a container uses) and build cache unused for 24 h; `update --prune`; freed space in the record, the applied post and the fleet report. After the 2026-10-28 full Docker disk (containerized-006). Host-side; no box isolation change.
 
 ## 9. Usability balance (architect, post-review)

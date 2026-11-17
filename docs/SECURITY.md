@@ -91,6 +91,17 @@ Safe practice:
 6. Do not start host Claude Code in the folder before you check `.claude/`
    and `.mcp.json`.
 
+**The CLI itself.** agentbox starts its own host commands (`git`, `docker`,
+`docker compose`, the Keychain and 1Password tools, and the others) with
+the working directory `/`, also when you start agentbox in a mount. So a
+`.git` or other per-folder config that the agent plants in the mount does
+not change them.
+Host `git` also runs without inherited repository variables such as
+`GIT_DIR`. One exception: `stack run` runs your command in the stack
+directory, on purpose. Enforced in `cli/agentbox/docker.py` and `cli/agentbox/box.py`; a
+unit test fails when a process call in the CLI does not name its working
+directory.
+
 **Detection.** The CLI snapshots the host-executed config in each `rw`
 mount before each session and headless run, scans again at the end, and
 warns about every change (`cli/agentbox/hostscan.py`; called from
@@ -260,8 +271,27 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
   only in the environment of the command that you name, with no shell. They
   are never a file, never in argv, and never in output; errors are scrubbed
   of the value. The scope `agentbox/_stack/<name>` is separate from every
-  profile and from `_shared`, and the notification webhook is refused. No box
-  and no new network path is involved.
+  profile and from `_shared`. An explicit `ref` in the manifest cannot name
+  an item in the agentbox namespace: not `_shared`, not a profile (this
+  includes the 1Password service-account token), and not a stack item. The
+  check covers every ref form (`keychain:`, `op://`, `env:`) under every
+  backend, and it ignores case. One limit: the check does not recognise an
+  `op://` ref that names the item by its 1Password ID. The notification
+  webhook is refused.
+- Limits of stack secrets. An agent that can write the stack directory (a
+  stack directory in a `rw` mount) can do these things at the next
+  `stack run`:
+  - Set `[stack] name` to the name of another stack. The manifest chooses
+    its own stack name, so its default refs (`NAME = {}`) then read the
+    items of that stack. The profile and `_shared` items stay out of reach.
+  - Name an item outside the agentbox namespace in an explicit ref. The
+    command gets its value.
+  - Change the compose files that `stack run` starts, for example to
+    bind-mount host paths. This is worse than the two items above.
+
+  Do not put a stack directory in a `rw` mount. Read the manifest and the
+  compose files before `stack run`. No box and no new network path is
+  involved.
 - Per-box random tokens (router master key, `MCP_GATEWAY_TOKEN`) and the
   HMAC key for the secret-set label are 0600 files in the state directory.
   The tokens rotate at `down`.
@@ -434,7 +464,9 @@ agentbox does not solve these risks. It documents them.
     egress container rotates `egress.log` above 20 MB and truncates it above
     30 MB (`images/egress/entrypoint.sh`). An agent can therefore push old
     denials out of the log. `agentbox denied` reads at most the last 16 MB
-    of each file and at most 5,000 hosts (`cli/agentbox/denied.py`).
+    of each file and at most 5,000 hosts (`cli/agentbox/denied.py`). A log
+    line that it cannot parse does not stop it: it skips the line and shows
+    the number of skipped lines.
 16. **Pinned boxes keep running.** `agentbox up` and interactive sessions
     pin the box until `agentbox down`. A process that the agent leaves in a
     pinned box keeps running, with the secrets and network access of the
@@ -466,7 +498,8 @@ agentbox does not solve these risks. It documents them.
     disk.
 21. **`agentbox denied` offers names that the agent chose.** An agent can
     request a lookalike or attacker-owned domain so that you allow it. Allow
-    only names that you know.
+    only names that you know. The command offers only plain ASCII host
+    names, never a name with a leading `.` (a wildcard entry).
 22. **Scheduled-run notifications show agent text.** With
     `notify_webhook_secret` set, the last line of each run's transcript goes
     to your Slack channel, as capped and escaped plain text. A prompt-injected

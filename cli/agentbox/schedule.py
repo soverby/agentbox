@@ -520,7 +520,7 @@ def _domain() -> str:
 
 
 def launchctl(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True, cwd="/")
 
 
 def is_loaded(label: str) -> bool:
@@ -600,7 +600,7 @@ def crontab_set_tag(text: str, t: str, line: str) -> str:
 
 
 def crontab_read() -> str:
-    r = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    r = subprocess.run(["crontab", "-l"], capture_output=True, text=True, cwd="/")
     if r.returncode != 0:
         if "no crontab" in r.stderr.lower():
             return ""
@@ -609,7 +609,7 @@ def crontab_read() -> str:
 
 
 def crontab_write(text: str) -> None:
-    r = subprocess.run(["crontab", "-"], input=text, capture_output=True, text=True)
+    r = subprocess.run(["crontab", "-"], input=text, capture_output=True, text=True, cwd="/")
     if r.returncode != 0:
         raise ScheduleError(f"crontab - failed: {r.stderr.strip()}")
 
@@ -877,7 +877,7 @@ def record(jd: Path, rec: dict, last: bool = True, history: bool = True) -> None
 
 def docker_up() -> bool:
     try:
-        r = subprocess.run(["docker", "info"], capture_output=True, timeout=60)
+        r = subprocess.run(["docker", "info"], capture_output=True, timeout=60, cwd="/")
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
@@ -891,7 +891,7 @@ def ensure_docker(profile: str, name: str, wait: float, poll: float) -> bool:
         return False
     log(profile, name, "Docker is not reachable; starting Docker Desktop (open -ga Docker)")
     with contextlib.suppress(OSError):
-        subprocess.run(["open", "-ga", "Docker"], capture_output=True, timeout=30)
+        subprocess.run(["open", "-ga", "Docker"], capture_output=True, timeout=30, cwd="/")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         time.sleep(poll)

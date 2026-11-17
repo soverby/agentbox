@@ -5,6 +5,7 @@ Squid native log format: time elapsed client code/status bytes method URL ...
 
 from __future__ import annotations
 
+import math
 import re
 import time
 import urllib.parse
@@ -81,20 +82,44 @@ def user_agent(fields: list[str]) -> str | None:
     return urllib.parse.unquote(q[1:-1])
 
 
-def host_port(method: str, url: str) -> tuple[str, str] | None:
+def host_port_raw(method: str, url: str) -> tuple[str, str] | None:
+    """(host as logged, port). Raises ValueError for a URL that urlsplit
+    refuses (the agent chooses it, PLAN §2.2); parse() skips and counts it."""
     if method == "CONNECT":
         host, _, port = url.rpartition(":")
         if not host:
             return None
-        return host.strip("[]").lower(), port
+        return host.strip("[]"), port
     parts = urllib.parse.urlsplit(url)
-    if not parts.hostname:
+    # hostname lowercases (non-ASCII too); take the host as sent from netloc
+    host = parts.netloc.rpartition("@")[2]
+    if host.startswith("["):
+        host = host[1 : host.find("]")] if "]" in host else host[1:]
+    else:
+        host = host.partition(":")[0]
+    if not host:
         return None
     try:
         port = str(parts.port or (443 if parts.scheme == "https" else 80))
     except ValueError:
         port = "?"
-    return parts.hostname.lower(), port
+    return host, port
+
+
+def host_port(method: str, url: str) -> tuple[str, str] | None:
+    """(lowercased host, port); see host_port_raw."""
+    hp = host_port_raw(method, url)
+    return None if hp is None else (hp[0].lower(), hp[1])
+
+
+def offer_problem(raw_host: str) -> str | None:
+    """Why a logged host is not offered for `allow` (PLAN §2.2): it must be a
+    plain ASCII host name as sent, with no leading '.' (a squid wildcard)."""
+    if not raw_host.isascii():
+        return "non-ASCII name"
+    if raw_host.startswith("."):
+        return "leading '.' (a wildcard entry); allow the exact name instead"
+    return domain_problem(raw_host.lower())
 
 
 def host_truncated(method: str, url: str) -> bool:
@@ -137,34 +162,33 @@ def parse(
 
     At most MAX_HOSTS unique hosts are kept; `stats["dropped"]` counts the
     lines of further hosts.
+
+    No line raises (PLAN §2.2): a denied line from `client_ip` that cannot be
+    parsed is skipped and counted in `stats["skipped"]`.
     """
     out: dict[str, Denial] = {}
-    dropped = 0
+    dropped = skipped = 0
     for line in lines:
-        f = line.split()
-        if len(f) < 7 or f[2] != client_ip or not f[3].startswith("TCP_DENIED"):
-            continue
         try:
-            ts = float(f[0])
-        except ValueError:
+            r = _line(line, client_ip, since, exclude)
+        except Exception:  # noqa: BLE001 - agent-chosen text; never stop the command
+            skipped += 1
             continue
-        if ts < since:
+        if r is None:
             continue
-        ua = user_agent(f)
-        if ua is not None and any(u == ua and a <= ts <= z for a, z, u in exclude):
+        if r is SKIP:
+            skipped += 1
             continue
-        hp = host_port(f[5], f[6])
-        if hp is None:
-            continue
-        host, port = hp
+        ts, method, url, raw_host, port = r
+        host = raw_host.lower()
         d = out.get(host)
         if d is None:
             if len(out) >= MAX_HOSTS:
                 dropped += 1
                 continue
             d = out[host] = Denial(host, first=ts)
-            problem = domain_problem(host)
-            if host_truncated(f[5], f[6]):
+            problem = offer_problem(raw_host)
+            if host_truncated(method, url):
                 d.allowable, d.reason = False, "host cut by the log width cap"
             elif problem:
                 d.allowable, d.reason = False, problem
@@ -175,10 +199,41 @@ def parse(
                 )
             else:
                 d.reason = "not on the allowlist"
+        elif d.allowable and (problem := offer_problem(raw_host)):
+            # the same lowercased host, also sent in a form that is not offered
+            d.allowable, d.reason = False, problem
         d.count += 1
         d.last = max(d.last, ts)
         if len(d.ports) < 20:
             d.ports.add(port)
     if stats is not None:
         stats["dropped"] = dropped
+        stats["skipped"] = skipped
     return sorted(out.values(), key=lambda d: (not d.allowable, -d.count, d.host))
+
+
+SKIP = object()  # a denied line of the client that cannot be parsed
+
+
+def _line(line: str, client_ip: str, since: float, exclude):
+    """None: not a denial of the client, or filtered. SKIP: the client's denial
+    that cannot be parsed. Else (ts, method, url, host as logged, port)."""
+    f = line.split()
+    if len(f) < 7 or f[2] != client_ip or not f[3].startswith("TCP_DENIED"):
+        return None
+    try:
+        ts = float(f[0])
+        datetime.fromtimestamp(ts)  # as_json formats it: refuse what it cannot
+    except (ValueError, OverflowError, OSError):
+        return SKIP
+    if not math.isfinite(ts):
+        return SKIP
+    if ts < since:
+        return None
+    ua = user_agent(f)
+    if ua is not None and any(u == ua and a <= ts <= z for a, z, u in exclude):
+        return None
+    hp = host_port_raw(f[5], f[6])
+    if hp is None:
+        return SKIP
+    return ts, f[5], f[6], hp[0], hp[1]

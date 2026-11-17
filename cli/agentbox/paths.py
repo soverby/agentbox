@@ -25,17 +25,18 @@ class ConfigError(Exception):
 
 def config_home() -> Path:
     v = os.environ.get("AGENTBOX_CONFIG_HOME")
-    return Path(v) if v else Path.home() / ".config" / "agentbox"
+    return Path(v).absolute() if v else Path.home() / ".config" / "agentbox"
 
 
 def state_home() -> Path:
     v = os.environ.get("AGENTBOX_STATE_HOME")
-    return Path(v) if v else Path.home() / ".local" / "state" / "agentbox"
+    return Path(v).absolute() if v else Path.home() / ".local" / "state" / "agentbox"
 
 
 def repo_root() -> Path:
     v = os.environ.get("AGENTBOX_REPO")
-    root = Path(v) if v else Path(__file__).resolve().parents[2]
+    # absolute: host processes run with cwd "/" (PLAN §2.3)
+    root = Path(v).absolute() if v else Path(__file__).resolve().parents[2]
     if not (root / "images" / "agent" / "build.sh").is_file():
         raise ConfigError(
             f"{root} is not an agentbox repo (no images/agent/build.sh); "

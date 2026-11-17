@@ -105,7 +105,7 @@ def github_token() -> str | None:
     if not _GH_TOKEN:
         tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         if not tok and shutil.which("gh"):
-            r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+            r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, cwd="/")
             tok = r.stdout.strip() if r.returncode == 0 else None
         _GH_TOKEN.append(tok or None)
     return _GH_TOKEN[0]

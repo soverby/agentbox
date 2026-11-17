@@ -61,7 +61,7 @@ def value_problem(value: str) -> str | None:
 
 def _run(argv: list[str], *, input: str | None = None, env: dict | None = None):
     try:
-        return subprocess.run(argv, input=input, capture_output=True, text=True, env=env)
+        return subprocess.run(argv, input=input, capture_output=True, text=True, env=env, cwd="/")
     except FileNotFoundError:
         raise SecretError(f"{argv[0]}: command not found") from None
 

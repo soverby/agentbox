@@ -195,3 +195,52 @@ def test_vscode_file_symlink_still_reported(tmp_path):
     assert any(
         ".vscode/tasks.json: added: symlink" in c for c in hs.diff(before, hs.snapshot(prof(r)))
     )
+
+
+# ---------------------------------------------------------------- bare repositories
+def bare(d):
+    """A bare repository (git finds it from inside the dir; ground truth:
+    git_config_probe.py cases bare_subdir and bare_mount_root)."""
+    (d / "objects").mkdir(parents=True)
+    (d / "refs").mkdir()
+    (d / "hooks").mkdir()
+    (d / "HEAD").write_text("ref: refs/heads/main\n")
+    (d / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = true\n")
+    return d
+
+
+@pytest.mark.xfail(strict=True, reason=GAP + "a bare repository in a subdirectory is not scanned")
+def test_bare_repo_in_subdir_config_reported(tmp_path):
+    m = tmp_path / "m"
+    b = bare(m / "b.git")
+    before = hs.snapshot(prof(m))
+    append(b / "config", "[core]\n\tpager = /x\n")
+    assert reported(before, prof(m))
+
+
+@pytest.mark.xfail(strict=True, reason=GAP + "a bare repository in a subdirectory is not scanned")
+def test_bare_repo_in_subdir_hook_reported(tmp_path):
+    m = tmp_path / "m"
+    b = bare(m / "b.git")
+    before = hs.snapshot(prof(m))
+    (b / "hooks" / "post-update").write_text("#!/bin/sh\n/x\n")
+    assert reported(before, prof(m))
+
+
+@pytest.mark.xfail(
+    strict=True, reason=GAP + "a mount root that is a bare repository is not scanned"
+)
+def test_mount_root_bare_repo_config_reported(tmp_path):
+    m = bare(tmp_path / "m")
+    before = hs.snapshot(prof(m))
+    append(m / "config", "[core]\n\tpager = /x\n")
+    assert reported(before, prof(m))
+
+
+def test_non_bare_repo_in_subdir_reported(tmp_path):
+    """Control: the same change in a subdir repo with a `.git` dir is reported."""
+    m = tmp_path / "m"
+    g = bare(m / "w" / ".git")
+    before = hs.snapshot(prof(m))
+    append(g / "config", "[core]\n\tpager = /x\n")
+    assert reported(before, prof(m))

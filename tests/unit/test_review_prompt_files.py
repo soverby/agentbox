@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -35,6 +36,11 @@ agents = ["claude"]
 [[mount]]
 host = "{mount}"
 mode = "rw"
+
+[[mount]]
+host = "{other}"
+path = "/other"
+mode = "ro"
 """
 
 GAP = "containerized-013: the reader follows symlinks, blocks on a FIFO and has no size cap"
@@ -51,8 +57,9 @@ def fake_bin(d: Path, name: str, body: str) -> None:
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    """Temp homes, one profile `p1` with one rw mount, a canary outside it,
-    fake launchctl, fake Docker exec. Nothing reaches a real daemon."""
+    """Temp homes, one profile `p1` with a rw mount and a second (ro) mount,
+    a canary outside both and one in the second mount, fake launchctl, fake
+    Docker exec. Nothing reaches a real daemon."""
     monkeypatch.setenv("AGENTBOX_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("AGENTBOX_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("AGENTBOX_LAUNCHAGENTS_DIR", str(tmp_path / "la"))
@@ -78,40 +85,109 @@ def world(tmp_path, monkeypatch):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "canary.txt").write_bytes(CANARY)
+    other = tmp_path / "othermnt"  # another mount of the same profile
+    other.mkdir()
+    (other / "canary.txt").write_bytes(CANARY)
     (tmp_path / "cfg" / "profiles").mkdir(parents=True)
     (tmp_path / "cfg" / "config.toml").write_text(
         f'secret_backend = "env"\nsecret_prefix = "{PREFIX}"\n'
     )
-    (tmp_path / "cfg" / "profiles" / "p1.toml").write_text(PROFILE.format(mount=mount))
+    (tmp_path / "cfg" / "profiles" / "p1.toml").write_text(PROFILE.format(mount=mount, other=other))
 
     seen: dict = {"stdin": []}
 
-    class Popen:  # the `docker compose exec` of a headless run
-        def __init__(self, cmd, stdout, stderr, stdin):
-            seen["stdin"].append(stdin.read())
-            r, w = os.pipe()
-            os.close(w)
-            self.stdout = os.fdopen(r, "rb")
+    monkeypatch.setattr(cli, "ensure_up", lambda b, accept=False: None)
+    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen(seen))
+    monkeypatch.setattr(boxmod, "is_running", lambda b: False)
+    monkeypatch.setattr(boxmod, "other_processes", lambda b: [])
+    monkeypatch.setattr(boxmod, "down", lambda b, volumes=False: None)
+    monkeypatch.setattr(boxmod, "down_locked", lambda b, volumes=False: None)
+    return {"tmp": tmp_path, "mount": mount, "outside": outside, "other": other, "seen": seen}
+
+
+def _cp(rc):
+    return subprocess.CompletedProcess([], rc, "", "")
+
+
+class _Sink:
+    """`proc.stdin` for stdin=PIPE: records what the CLI writes."""
+
+    def __init__(self, buf: bytearray):
+        self.buf = buf
+
+    def write(self, b):
+        self.buf.extend(b)
+        return len(b)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def fake_popen(seen: dict):
+    """The `docker compose exec` of a headless run. stdin may be a file
+    object, an fd, or subprocess.PIPE (then `proc.stdin.write` or
+    `communicate(input=...)`), so the fake does not force how a fix sends the
+    bytes. Every byte that reaches the box is in seen["stdin"]."""
+
+    class Popen:
+        def __init__(self, cmd, stdout=None, stderr=None, stdin=None, **kw):
+            self.args, self.returncode = cmd, 0
+            buf = bytearray()
+            seen["stdin"].append(buf)
+            if stdin is subprocess.PIPE:
+                self.stdin = _Sink(buf)
+            elif isinstance(stdin, int):
+                while chunk := os.read(stdin, 65536):
+                    buf.extend(chunk)
+                self.stdin = None
+            elif stdin is not None:
+                buf.extend(stdin.read())
+                self.stdin = None
+            if stdout is subprocess.PIPE:
+                r, w = os.pipe()
+                os.close(w)
+                self.stdout = os.fdopen(r, "rb")
+            else:
+                self.stdout = None
+
+        def communicate(self, input=None, timeout=None):
+            if input:
+                seen["stdin"][-1].extend(input)
+            return (b"" if self.stdout else None), None
 
         def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
             return 0
 
         def kill(self):
             pass
 
-    monkeypatch.setattr(cli, "ensure_up", lambda b, accept=False: None)
-    monkeypatch.setattr(cli.subprocess, "Popen", Popen)
-    monkeypatch.setattr(boxmod, "is_running", lambda b: False)
-    monkeypatch.setattr(boxmod, "other_processes", lambda b: [])
-    monkeypatch.setattr(boxmod, "down", lambda b, volumes=False: None)
-    monkeypatch.setattr(boxmod, "down_locked", lambda b, volumes=False: None)
-    return {"tmp": tmp_path, "mount": mount, "outside": outside, "seen": seen}
+    return Popen
 
 
-def _cp(rc):
-    import subprocess
-
-    return subprocess.CompletedProcess([], rc, "", "")
+def test_fake_popen_accepts_every_stdin_form(tmp_path):
+    """The fake records the bytes for a file, an fd, PIPE + write, and
+    communicate(input=...)."""
+    seen: dict = {"stdin": []}
+    P = fake_popen(seen)
+    f = tmp_path / "f"
+    f.write_bytes(b"one")
+    with f.open("rb") as fh:
+        P(["x"], stdout=subprocess.PIPE, stdin=fh)
+    fd = os.open(f, os.O_RDONLY)
+    try:
+        P(["x"], stdin=fd)
+    finally:
+        os.close(fd)
+    p = P(["x"], stdin=subprocess.PIPE)
+    p.stdin.write(b"three")
+    P(["x"], stdin=subprocess.PIPE).communicate(input=b"four")
+    assert [bytes(b) for b in seen["stdin"]] == [b"one", b"one", b"three", b"four"]
 
 
 def bounded(fn, fifo: Path | None = None, limit: float = 1.5):
@@ -158,12 +234,22 @@ def plant(world, case: str, name: str) -> Path:
     elif case == "oversize":
         p = mount / name
         p.write_bytes(CANARY + b"x" * schedule.SOURCE_MAX)
+    elif case == "into_other_mount":  # a symlink into another mount of the profile
+        p = mount / name
+        p.symlink_to(world["other"] / "canary.txt")
+    elif case == "parent_into_other_mount":
+        (mount / "sub").symlink_to(world["other"], target_is_directory=True)
+        p = mount / "sub" / "canary.txt"
     else:
         raise AssertionError(case)
     return p
 
 
-CASES = ["symlink", "parent_symlink", "fifo", "oversize"]
+# into_other_mount / parent_into_other_mount: the plan's fix keeps the realpath
+# of a file named in a rw mount inside that same mount (and refuses a final
+# symlink with O_NOFOLLOW), so a link into another mount is refused too.
+CASES = ["symlink", "parent_symlink", "fifo", "oversize", "into_other_mount",
+         "parent_into_other_mount"]  # fmt: skip
 KINDS = ["prompt", "cmd"]
 
 

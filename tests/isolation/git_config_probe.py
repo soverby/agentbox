@@ -8,6 +8,14 @@ the host, the same text goes through `hostscan.parse_git_config_ex`. One line
 per case: SEEN_BY_GIT_ONLY (git sees a key that hostscan misses), SEEN_BY_HOSTSCAN_ONLY,
 SAME, or GIT_ERROR.
 
+Part 1b (F3): repository layouts that hostscan does not scan: a bare
+repository in a subdirectory of the mount, the mount root as a bare
+repository, and a submodule git dir (`.git/modules/<n>/config`). git runs
+`git config --list --show-origin` and `git rev-parse --git-dir` from inside
+the directory a user would work in. On the host, `hostscan.snapshot` scans the
+same tree as a rw mount. A case is SEEN_BY_GIT_ONLY when git reads a risky
+key (by `hostscan.risky_key`) that the snapshot does not record.
+
 Part 2 (F8): a folder with a planted `.git`. `GIT_TRACE=1 GIT_TRACE_SETUP=1
 git config --global --get user.name` (the call `box.host_git` makes) and
 `git rev-parse --git-dir`, first with the planted folder as the working
@@ -68,6 +76,28 @@ PARSE_CASES: dict[str, dict[str, str]] = {
     "control_value_continuation": {"config": "[core]\n\tbare = false\n\tfsmonitor = /x\\\ny\n"},
 }
 
+# Part 1b: name -> (files relative to the mount root, a value None makes a
+# dir; the dir git runs in, relative to the mount root).
+BARE = {
+    "HEAD": "ref: refs/heads/main\n",
+    "objects/": None,
+    "refs/": None,
+    "config": "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tpager = /x\n",
+}
+SCAN_CASES: dict[str, tuple[dict[str, str | None], str]] = {
+    "bare_subdir": ({f"b.git/{k}": v for k, v in BARE.items()}, "b.git"),
+    "bare_mount_root": (dict(BARE), "."),
+    "module_config": ({
+        ".git/HEAD": "ref: refs/heads/main\n", ".git/objects/": None, ".git/refs/": None,
+        ".git/config": "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        ".git/modules/sub/HEAD": "ref: refs/heads/main\n", ".git/modules/sub/objects/": None,
+        ".git/modules/sub/refs/": None,
+        ".git/modules/sub/config": "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+                                   "\tworktree = ../../../sub\n\tfsmonitor = /x\n",
+        "sub/.git": "gitdir: ../.git/modules/sub\n",
+    }, "sub"),
+}  # fmt: skip
+
 # Part 2: name -> files relative to the variant dir (".git/..." or other).
 # A value None makes a directory.
 F8_CASES: dict[str, dict[str, str | None]] = {
@@ -87,9 +117,10 @@ F8_CASES: dict[str, dict[str, str | None]] = {
 RUN_SH = r"""
 set -u
 export HOME=/work/home GIT_CONFIG_NOSYSTEM=1 GIT_PAGER=cat PAGER=cat GIT_TERMINAL_PROMPT=0
-mkdir -p "$HOME" /work/parse /work/f8
+mkdir -p "$HOME" /work/parse /work/f8 /work/scan
 printf '[user]\n\tname = probe-user\n' > "$HOME/.gitconfig"
 cp -R /cases/parse/. /work/parse/
+cp -R /cases/scan/. /work/scan/
 cp -R /cases/f8/. /work/f8/
 run() {  # label dir cmd...
   label=$1; dir=$2; shift 2
@@ -105,6 +136,12 @@ echo "@@GIT $(git --version)"
 for c in /work/parse/*; do
   n=$(basename "$c")
   run "parse $n" "$c" git --no-pager config --list --show-origin
+done
+for c in /work/scan/*; do
+  n=$(basename "$c")
+  sub=$(cat "/cases/scan-run/$n")
+  run "scan $n list" "$c/$sub" git --no-pager config --list --show-origin
+  run "scan $n git-dir" "$c/$sub" git --no-pager rev-parse --git-dir
 done
 for c in /work/f8/*; do
   [ -d "$c" ] || continue
@@ -169,9 +206,24 @@ def write_gitdir(d: Path, files: dict[str, str]) -> None:
         (d / name).write_text(text)
 
 
+def write_tree(root: Path, files: dict[str, str | None]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    for rel, text in files.items():
+        p = root / rel
+        if text is None:
+            p.mkdir(parents=True, exist_ok=True)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+
+
 def write_cases(base: Path) -> None:
     for name, files in PARSE_CASES.items():
         write_gitdir(base / "parse" / name / ".git", files)
+    for name, (files, run_dir) in SCAN_CASES.items():
+        write_tree(base / "scan" / name, files)
+        (base / "scan-run").mkdir(exist_ok=True)
+        (base / "scan-run" / name).write_text(run_dir + "\n")
     f8 = base / "f8"
     f8.mkdir()
     for name, files in F8_CASES.items():
@@ -230,11 +282,12 @@ def parse_output(text: str) -> tuple[str, dict[str, dict]]:
 
 
 def git_pairs(out: list[str]) -> list[dict]:
-    """`file:<origin>\\t<key>=<value>` lines from local (planted) files only."""
+    """`file:<origin>\\t<key>=<value>` lines from planted files only (not the
+    probe's own global config in /work/home)."""
     pairs = []
     for line in out:
         origin, _, kv = line.partition("\t")
-        if not origin.startswith("file:.git/"):
+        if not origin.startswith("file:") or origin.startswith("file:/work/home/"):
             continue
         key, _, value = kv.partition("=")
         pairs.append({"origin": origin[len("file:") :], "key": key, "value": value})
@@ -259,6 +312,36 @@ def parse_results(runs: dict) -> list[dict]:
         res.append({
             "case": name, "status": status, "git_keys": git_keys, "hostscan_keys": hs_keys,
             "hostscan_unparsed": unparsed, "git_only": git_only, "hostscan_only": hs_only,
+        })  # fmt: skip
+    return res
+
+
+def scan_results(runs: dict) -> list[dict]:
+    """Risky keys git reads in each layout against what hostscan.snapshot records."""
+    from types import SimpleNamespace
+
+    res = []
+    for name, (files, run_dir) in SCAN_CASES.items():
+        r = runs.get(f"scan {name} list")
+        g = runs.get(f"scan {name} git-dir") or {"rc": None, "out": [], "err": []}
+        with tempfile.TemporaryDirectory(prefix="git-config-probe-scan-") as t:
+            write_tree(Path(t) / "m", files)
+            mount = SimpleNamespace(mode="rw", host_real=str(Path(t) / "m"))
+            snap = hostscan.snapshot(SimpleNamespace(mounts=[mount]))
+        recorded = {m.group(1).split("#")[0].lower() for k in snap["items"]
+                    if (m := re.search(r"\[([^\]]+)\]$", k))}  # fmt: skip
+        if r is None or r["rc"] != 0:
+            res.append({"case": name, "status": "GIT_ERROR", "git": r})
+            continue
+        gp = git_pairs(r["out"])
+        risky = sorted({f"{p['key']}={p['value']} ({p['origin']})" for p in gp
+                        if hostscan.risky_key(p["key"].lower(), p["value"])
+                        and p["key"].lower() not in recorded})  # fmt: skip
+        res.append({
+            "case": name, "status": "SEEN_BY_GIT_ONLY" if risky else "SAME",
+            "run_dir": run_dir, "git_dir": "\n".join(g["out"]) or "\n".join(g["err"])[-200:],
+            "git_keys": sorted({p["key"] for p in gp}), "git_only": risky,
+            "hostscan_items": sorted(snap["items"]), "hostscan_incomplete": snap["incomplete"],
         })  # fmt: skip
     return res
 
@@ -341,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
         version, runs = parse_output(run_container(image, tmp))
         print(f"container git: {version or 'unknown'}")
         parse = parse_results(runs)
+        scan = scan_results(runs)
         f8 = f8_results(runs)
     except (ProbeError, OSError, subprocess.SubprocessError) as e:
         print(f"git_config_probe: {e}", file=sys.stderr)
@@ -354,10 +438,18 @@ def main(argv: list[str] | None = None) -> int:
             continue
         keys = r["git_only"] or r["hostscan_only"] or r["git_keys"]
         print(f"{r['status']} {r['case']}: {', '.join(keys)}")
+    for r in scan:
+        if r["status"] == "GIT_ERROR":
+            g = r.get("git") or {}
+            print(f"GIT_ERROR {r['case']}: rc={g.get('rc')} {' '.join(g.get('err', []))[-200:]}")
+            continue
+        keys = ", ".join(r["git_only"]) or "no risky key missed"
+        print(f"{r['status']} {r['case']}: {keys} [git dir from {r['run_dir']}: {r['git_dir']}]")
     for r in f8:
         print(f8_line(r))
     out = Path(a.json) if a.json else Path(tempfile.gettempdir()) / "git_config_probe.json"
-    out.write_text(json.dumps({"image": image, "git": version, "parse": parse, "f8": f8},
+    out.write_text(json.dumps({"image": image, "git": version, "parse": parse, "scan": scan,
+                               "f8": f8},
                               indent=1) + "\n")  # fmt: skip
     print(f"json: {out}")
     return 0

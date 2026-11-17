@@ -62,34 +62,39 @@ def scoped_ref(backend: str, scope: str, name: str) -> str:
 SCOPES = [("_shared", "CLAUDE_CODE_OAUTH_TOKEN"), ("p1", "OTHER_API_KEY")]
 
 
+BACKENDS = ["keychain", "op", "env"]
+FORMS = ["keychain", "op", "env"]
+REFUSED = r"secrets\.X_KEY"  # the refusal names the manifest key, whatever its text
+
+
 @pytest.mark.xfail(strict=True, reason=GAP)
 @pytest.mark.parametrize("scope,name", SCOPES)
-def test_keychain_ref_into_profile_or_shared_refused(env, scope, name):
-    ref = f"keychain:{PREFIX}/{scope}/{name}"
-    assert ref == scoped_ref("keychain", scope, name)
+@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_ref_into_profile_or_shared_refused(env, backend, form, scope, name):
+    """Every ref form into the profile and _shared scopes, under every
+    configured backend: a fix that refuses only the configured backend's own
+    form must not pass (the stores are separate, the items are not)."""
+    ref = scoped_ref(form, scope, name)
+    prefix = {"keychain": f"keychain:{PREFIX}/", "op": "op://probe-vault/",
+              "env": "env:AGENTBOX_TEST_P8_"}[form]  # fmt: skip
+    assert ref.startswith(prefix)
     d = manifest(env / "proj", ref)
-    with pytest.raises(stack.StackError):
-        stack.load(d, cfg_for("keychain"))
+    with pytest.raises(stack.StackError, match=REFUSED):
+        stack.load(d, cfg_for(backend))
 
 
-@pytest.mark.xfail(strict=True, reason=GAP + " (op backend form)")
-@pytest.mark.parametrize("scope,name", SCOPES)
-def test_op_ref_into_profile_or_shared_refused(env, scope, name):
-    ref = scoped_ref("op", scope, name)
-    assert ref.startswith("op://probe-vault/")
+@pytest.mark.xfail(strict=True, reason=GAP + " (op service-account token, a Keychain item)")
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_op_service_account_token_ref_refused(env, backend):
+    """With the op backend, each profile's 1Password service-account token is
+    the Keychain item <prefix>/<profile>/_OP_SERVICE_ACCOUNT_TOKEN."""
+    sa = secretstore.sa_token_ref(cfg_for("op"), "p1")
+    ref = sa.replace(secretstore.OWNED, "keychain:", 1)
+    assert ref == f"keychain:{PREFIX}/p1/{secretstore.OP_SA_NAME}"
     d = manifest(env / "proj", ref)
-    with pytest.raises(stack.StackError):
-        stack.load(d, cfg_for("op"))
-
-
-@pytest.mark.xfail(strict=True, reason=GAP + " (env backend form)")
-@pytest.mark.parametrize("scope,name", SCOPES)
-def test_env_ref_into_profile_or_shared_refused(env, scope, name):
-    ref = scoped_ref("env", scope, name)
-    assert ref.startswith("env:AGENTBOX_TEST_P8_")
-    d = manifest(env / "proj", ref)
-    with pytest.raises(stack.StackError):
-        stack.load(d, cfg_for("env"))
+    with pytest.raises(stack.StackError, match=REFUSED):
+        stack.load(d, cfg_for(backend))
 
 
 @pytest.mark.parametrize("scope,name", SCOPES)
@@ -99,7 +104,7 @@ def test_owned_form_cannot_be_written_in_a_manifest(env, scope, name):
     ref = secretstore.default_ref(cfg_for("keychain"), scope, name)
     assert ref.startswith(secretstore.OWNED)
     d = manifest(env / "proj", ref)
-    with pytest.raises(stack.StackError, match="must be keychain:"):
+    with pytest.raises(stack.StackError, match=REFUSED + r"\.ref: must be keychain:"):
         stack.load(d, cfg_for("keychain"))
 
 

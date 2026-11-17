@@ -12,10 +12,13 @@ in one process. Each child runs as production does:
     shebang it falls back to its own interpreter and says so (then
     `host_code_paths` can differ from production).
 (b) Code: `python -I -B`; the child puts `<repo>/cli` first on `sys.path`
-    (not PYTHONPATH, which would also land in `host_code_paths`) and checks
-    that `agentbox` was imported from that repo. That interpreter can have an
-    editable install of `main`: if the import came from elsewhere, the gate
-    stops with exit 2.
+    (not PYTHONPATH, which would also land in `host_code_paths`). That
+    interpreter can have an editable install of `main` through a meta-path
+    finder that serves any `agentbox.*` sub-module the repo lacks: the child
+    removes every `__editable__*` finder from `sys.meta_path` and
+    `sys.path_hooks` before the import, and before it prints its result it
+    checks that every loaded `agentbox` / `agentbox.*` module with a file
+    comes from `<repo>/cli/agentbox`. If not, the gate stops with exit 2.
 (c) Repo identity: after the merge the branch code runs from the base
     location, so in the branch child `profile.agentbox_repos` returns the
     base repo's real path.
@@ -25,10 +28,11 @@ What the child runs, with the real code:
   `box.load` (host checks, symlink checks), `mcpgw.check`, `router.check`,
   and the pure renders of the Compose document and the squid files
   (placeholder image names; subnet index from `<state>/<profile>/subnet`,
-  else 1);
+  else 1), with the caller's environment (as an interactive `up`);
 - every `<state>/<profile>/schedules/*/job.json`: what `schedule.fire` does
   before a run: `load_job`, `job_kind`, and `cli.sched_preflight` with
-  `job_code_paths`;
+  `job_code_paths`, with PATH and HOME from the job's recorded `env` (as a
+  real fire gets them from its plist), restored after each job;
 - every `com.agentbox.*.plist` in the LaunchAgents dir (read by the parent
   with `plistlib`): `cli.build_parser().parse_args(ProgramArguments[1:])`,
   parse only, never dispatched.
@@ -39,6 +43,18 @@ and `subprocess` raise; `paths.state_dir` always runs as `create=False`; the
 secret fetcher returns a placeholder and `secretstore.get/exists/_run`
 raise, so no secret backend (Keychain, op, env store) is read and no Docker
 command runs. Stdlib only.
+
+Secret refs: the placeholder fetcher records each ref it is asked for (the
+name of the item, never a value). Each job item, and each profile item that
+asks for any, carries a `secret_refs` hash of the sorted refs, so a branch
+that reads a new or different ref is CHANGED. The normal output shows only
+the item and the word `secret_refs`; `--json` holds the ref strings.
+
+Known limit: `paths.state_dir` and `profile.agentbox_repos` are patched as
+module attributes. A branch that imports either one by name
+(`from .paths import state_dir`) gets past the patch: a write then fails
+loud (read-only guard: REGRESSION), but a repo-identity difference (c) would
+be missed.
 
 Usage: python3 tests/fleet_preflight.py --base-repo MAIN --branch-repo BRANCH
            [--config-home DIR] [--state-home DIR] [--launchagents-dir DIR]
@@ -109,6 +125,17 @@ for _n in ("mkdir", "makedirs", "chmod", "chown", "lchown", "replace", "rename",
         setattr(os, _n, refuse(f"os.{_n}"))
 subprocess.Popen = refuse("subprocess")
 
+
+def _editable(x):
+    names = (getattr(x, "__module__", None), getattr(x, "__name__", None),
+             getattr(x, "__qualname__", None), type(x).__module__, type(x).__name__)
+    return any(isinstance(n, str) and n.startswith("__editable__") for n in names)
+
+
+sys.meta_path[:] = [f for f in sys.meta_path if not _editable(f)]
+sys.path_hooks[:] = [h for h in sys.path_hooks if not _editable(h)]
+sys.path_importer_cache.clear()
+
 import agentbox
 
 PKG = os.path.join(REPO, "cli", "agentbox") + os.sep
@@ -125,7 +152,17 @@ if req.get("as_repo"):
     _as = (os.path.realpath(req["as_repo"]),)
     profmod.agentbox_repos = lambda: _as
 PLACEHOLDER = "preflight-placeholder-not-a-secret"
-secretstore.fetcher = lambda cfg, profile: (lambda ref: PLACEHOLDER)
+REFS = []  # ref strings asked for by the current item (names, never values)
+
+
+def _fetcher(cfg, profile):
+    def fetch(ref):
+        REFS.append(str(ref))
+        return PLACEHOLDER
+    return fetch
+
+
+secretstore.fetcher = _fetcher
 for _n in ("get", "exists", "set", "delete", "_run"):
     setattr(secretstore, _n, refuse(f"secretstore.{_n}"))
 
@@ -155,8 +192,15 @@ out = {"agentbox": os.path.realpath(agentbox.__file__), "python": sys.executable
 pdir = cfg_home / "profiles"
 names = sorted(f.stem for f in pdir.glob("*.toml") if f.is_file() and ".bak" not in f.name) \
     if pdir.is_dir() else []
+def with_refs(renders):
+    refs = sorted(set(REFS))
+    renders["secret_refs"] = sha(json.dumps(refs))
+    return renders, refs
+
+
 for name in names:
     key = f"profile:{name}"
+    REFS.clear()
     try:
         b = boxmod.load(name)
         mcpgw.check(b.profile)
@@ -167,7 +211,10 @@ for name in names:
         doc = compose.render(ctx)
         renders = {"compose.json": sha(json.dumps(doc, indent=1) + "\n")}
         renders.update({f"egress/{k}": sha(v) for k, v in sorted(files.items())})
-        out["items"][key] = {"status": "ok", "renders": renders}
+        refs = []
+        if REFS:
+            renders, refs = with_refs(renders)
+        out["items"][key] = {"status": "ok", "renders": renders, "secret_refs": refs}
     except BaseException as e:
         out["items"][key] = {"status": "error", "error": err(e)}
 
@@ -175,17 +222,30 @@ jobs = sorted(state_home.glob("*/schedules/*/job.json")) if state_home.is_dir() 
 for jf in jobs:
     pname, jname = jf.parts[-4], jf.parts[-2]
     key = f"job:{pname}/{jname}"
+    REFS.clear()
+    saved = {k: os.environ.get(k) for k in ("PATH", "HOME")}
     try:  # what schedule.fire does before a run
         job = schedule.load_job(pname, jname)
         kind = schedule.job_kind(job)
         agent = job["agent"] if kind == "agent" else None
+        jenv = job.get("env") or {}
+        for k in ("PATH", "HOME"):  # a real fire gets these from the job's plist
+            if isinstance(jenv.get(k), str):
+                os.environ[k] = jenv[k]
         msg, warns = cli.sched_preflight(pname, agent, job.get("model"),
                                          schedule.job_code_paths(job))
         if msg is not None:
             raise ValueError(msg)
-        out["items"][key] = {"status": "ok", "renders": {"warnings": sha(json.dumps(warns))}}
+        renders, refs = with_refs({"warnings": sha(json.dumps(warns))})
+        out["items"][key] = {"status": "ok", "renders": renders, "secret_refs": refs}
     except BaseException as e:
-        out["items"][key] = {"status": "error", "error": err(e)}
+        out["items"][key] = {"status": "error", "error": err(e), "secret_refs": sorted(set(REFS))}
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 for label, argv in sorted(req.get("launchd", {}).items()):
     key = f"launchd:{label}"
@@ -211,6 +271,12 @@ for label, argv in sorted(req.get("launchd", {}).items()):
     except BaseException as e:
         out["items"][key] = {"status": "error", "error": err(e)}
 
+bad = sorted(f"{n} from {getattr(m, '__file__', None)}" for n, m in list(sys.modules.items())
+             if (n == "agentbox" or n.startswith("agentbox.")) and getattr(m, "__file__", None)
+             and not os.path.realpath(m.__file__).startswith(PKG))
+if bad:
+    sys.stderr.write("agentbox modules imported from outside " + PKG + ": " + "; ".join(bad) + "\n")
+    sys.exit(3)
 sys.stdout.write(json.dumps(out))
 """
 

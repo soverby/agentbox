@@ -394,3 +394,129 @@ def test_compare_words():
     )  # fmt: skip
     assert [r["result"] for r in rows] == ["SAME", "REGRESSION", "FIXED", "CHANGED", "BROKEN"]
     assert rows[-1]["detail"] == "base: E | branch: F"
+
+
+# ---------------------------------------------------------------- round 3
+FINDER_PRELUDE = """
+import importlib.util, os, sys, types
+_PKG = {pkg!r}
+_m = types.ModuleType({mod!r})
+sys.modules[{mod!r}] = _m
+
+
+class _EditableFinder:  # like setuptools' editable finder: serves agentbox.* from main
+    @classmethod
+    def find_spec(cls, fullname, path=None, target=None):
+        if not fullname.startswith("agentbox."):
+            return None
+        f = os.path.join(_PKG, fullname.split(".", 1)[1].replace(".", "/") + ".py")
+        return importlib.util.spec_from_file_location(fullname, f) if os.path.isfile(f) else None
+
+
+_EditableFinder.__module__ = {mod!r}
+sys.meta_path.append(_EditableFinder)
+"""
+
+
+def finder_python(tmp_path, mod: str) -> Path:
+    """A `--python` wrapper: the real interpreter with a fake editable-install
+    finder (module name `mod`) that serves agentbox.* from this repo, as the
+    uv tool venv does for main. The real venv is not used."""
+    w = tmp_path / f"python-{mod}"
+    prelude = FINDER_PRELUDE.format(pkg=str(ROOT / "cli" / "agentbox"), mod=mod)
+    w.write_text(
+        f"#!{sys.executable}\nimport os, sys\nPRELUDE = {prelude!r}\na = sys.argv[1:]\n"
+        "i = a.index('-c')\n"
+        "os.execv(sys.executable, [sys.executable, *a[:i], '-c', PRELUDE + a[i + 1], *a[i + 2:]])\n"
+    )
+    w.chmod(0o755)
+    return w
+
+
+def test_editable_finder_removed_missing_module_is_not_same(homes, tmp_path):
+    """Reviewer case: the branch lacks router.py; an editable finder of main
+    would serve it (false SAME). The child removes `__editable__*` finders, so
+    the import fails: gate error, never SAME."""
+    br = repo_copy(tmp_path, "branch")
+    (br / "cli" / "agentbox" / "router.py").unlink()
+    py = finder_python(tmp_path, "__editable___agentbox_9_9_9_finder")
+    r, lines = run_gate(ROOT, br, homes, "--python", str(py), python=False)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "cannot import name 'router'" in r.stderr or "No module named 'agentbox.router'" in (
+        r.stderr
+    )
+    assert "imported from outside" not in r.stderr  # the finder was removed, not caught later
+    assert not any(w == "SAME" for w, _ in lines.values())
+    r, lines = run_gate(ROOT, ROOT, homes, "--python", str(py), python=False)
+    assert r.returncode == 0 and lines["profile:alpha"] == ("SAME", "ok")  # control
+
+
+def test_module_from_another_repo_is_gate_error(homes, tmp_path):
+    """A finder the child does not know by name serves router.py from this
+    repo: the final module check catches it (gate exit 2)."""
+    br = repo_copy(tmp_path, "branch")
+    (br / "cli" / "agentbox" / "router.py").unlink()
+    py = finder_python(tmp_path, "some_other_finder")
+    r, lines = run_gate(ROOT, br, homes, "--python", str(py), python=False)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "agentbox modules imported from outside" in r.stderr
+    assert f"agentbox.router from {ROOT / 'cli' / 'agentbox' / 'router.py'}" in r.stderr
+    assert lines == {}
+
+
+def test_new_secret_ref_is_changed(homes, tmp_path):
+    """A branch that reads one more secret ref at fire time: CHANGED, with
+    the item named; the ref text is only in --json."""
+    br = repo_copy(tmp_path, "branch", {"cli": (
+        "_preflight_orig_sched_check = sched_check\n\n\n"
+        "def sched_check(prof, cfg, agent, model):\n"
+        "    secretstore.fetcher(cfg, prof.name)('keychain:extra-credential')\n"
+        "    return _preflight_orig_sched_check(prof, cfg, agent, model)\n"
+    )})  # fmt: skip
+    out = tmp_path / "out.json"
+    r, lines = run_gate(ROOT, br, homes, "--json", str(out))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert lines["job:alpha/daily"] == ("CHANGED", "secret_refs")
+    assert lines["profile:alpha"] == ("SAME", "ok")
+    assert "extra-credential" not in r.stdout
+    rows = {x["item"]: x for x in json.loads(out.read_text())["rows"]}
+    assert "keychain:extra-credential" in rows["job:alpha/daily"]["branch"]["secret_refs"]
+    assert "keychain:extra-credential" not in rows["job:alpha/daily"]["base"]["secret_refs"]
+
+
+def add_env_jobs(homes):
+    _, state, _ = homes
+    for n, env in (("a-path", {"PATH": "/job/a/bin"}), ("b-nopath", {}),
+                   ("c-home", {"HOME": str(ROOT / "examples")})):  # fmt: skip
+        jd = state / "alpha" / "schedules" / n
+        jd.mkdir(parents=True)
+        j = job("alpha", n)
+        j["env"] = env
+        (jd / "job.json").write_text(json.dumps(j))
+
+
+CALLER_PATH = "/usr/bin:/bin:/caller-marker"
+
+
+def test_job_items_use_job_path_and_home(homes, tmp_path):
+    """Job items get PATH and HOME from job.json `env` (as a real fire), and
+    the caller's values come back after each job; profile items keep the
+    caller's environment."""
+    add_env_jobs(homes)
+    env = {**os.environ, "PATH": CALLER_PATH}
+    br = repo_copy(tmp_path, "branch", {"cli": (
+        "def sched_preflight(profile, agent, model=None, code=()):\n"
+        "    return f\"PATH={os.environ.get('PATH')} HOME={os.environ.get('HOME')}\", []\n"
+    )})  # fmt: skip
+    r, lines = run_gate(ROOT, br, homes, env=env)
+    assert lines["job:alpha/a-path"][0] == "REGRESSION"
+    assert lines["job:alpha/a-path"][1].startswith("ValueError: PATH=/job/a/bin HOME=")
+    assert lines["job:alpha/b-nopath"][1].startswith(f"ValueError: PATH={CALLER_PATH} HOME=")
+    assert f"PATH={CALLER_PATH} HOME={ROOT / 'examples'}" in lines["job:alpha/c-home"][1]
+    assert f"HOME={os.environ['HOME']}" in lines["job:alpha/daily"][1]
+    # unpatched: the job HOME makes the profile's mount equal to HOME (refused,
+    # as a real fire would); the profile item keeps the caller's HOME
+    r, lines = run_gate(ROOT, ROOT, homes, env=env)
+    word, detail = lines["job:alpha/c-home"]
+    assert word == "BROKEN" and "never mountable" in detail
+    assert lines["job:alpha/a-path"] == ("SAME", "ok") and lines["profile:alpha"] == ("SAME", "ok")

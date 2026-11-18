@@ -221,8 +221,25 @@ def wait_router(box: Box, timeout: float = ROUTER_WAIT) -> None:
         raise BoxError(f"router not healthy ({st}):\n{tail}")
 
 
+# Inherited variables that point git at a repository (PLAN §2.3).
+GIT_REPO_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)  # fmt: skip
+
+
+def host_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV}
+    env["GIT_CEILING_DIRECTORIES"] = "/"
+    return env
+
+
 def host_git(key: str) -> str | None:
-    r = docker.run(["git", "config", "--global", "--get", key], check=False)
+    """Host global git config value. cwd `/` and no repository variables: git
+    finds no repository, so nothing the agent plants in a mount is read."""
+    r = docker.run(
+        ["git", "config", "--global", "--get", key], check=False, cwd="/", env=host_git_env()
+    )
     v = r.stdout.strip()
     return v or None
 

@@ -86,7 +86,7 @@ def open_browser(url: str) -> bool:
         return False
     try:
         subprocess.run([exe, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=15, check=False)  # fmt: skip
+                       stderr=subprocess.DEVNULL, timeout=15, check=False, cwd="/")  # fmt: skip
         return True
     except (OSError, subprocess.TimeoutExpired):
         return False

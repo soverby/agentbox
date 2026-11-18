@@ -849,6 +849,13 @@ agentbox run myproject --agent claude --prompt-file task.md --timeout 30m
 
 - The CLI gives the prompt file to the agent on stdin (`claude -p`,
   `codex exec -`, `pi -p`). The prompt is never on a command line.
+- The prompt file (and the `--cmd-file` script) must be a regular file of
+  at most 1 MiB. `run`, `schedule add`, and `schedule edit` refuse a FIFO,
+  a device, or a folder. When the path goes into a `rw` mount of the
+  profile, the file must stay in that mount: a symlink out of the mount is
+  refused. A file in a `rw` mount gives a warning, because the agent can
+  change it. Keep prompt files outside `rw` mounts when you can. See
+  [SECURITY.md](SECURITY.md#t1-files).
 - The run starts in the mount that contains the current directory, else in
   the first mount.
 - If the box is not running, `run` starts it and stops it at the end. See
@@ -1154,6 +1161,18 @@ that the box prints as its last line reaches the command. The command may
 run for 30 seconds (5 seconds when the fire was terminated). Then the CLI
 sends SIGKILL to its process group. The CLI also stops any process that the
 command leaves running.
+
+Keep the program, its folder, and each file in the command line outside
+every `rw` mount of every profile. A box can change files in its `rw`
+mounts, and the host runs the hook with your rights. When a path of the
+command is in such a mount, or a profile file cannot be read, the hook does
+not run: `schedule ls` shows `warning: fire hook failed: refused: <reason>`,
+and `agentbox doctor` check 23 fails. The fire itself is not changed. The
+same rule applies to `report_command`; the fleet report then shows
+`report_command not run: <reason>`. The check does not see the files that the
+program loads (modules, config files), and it does not see a path inside a
+shell string (`sh -c "..."`) or a joined option (`-I/path`). Keep those
+outside `rw` mounts too, and name the program directly as the first word.
 
 A consumer reads the payload from stdin and treats `detail` and `message` as
 data. They can hold text that the agent in the box chose:

@@ -314,6 +314,12 @@ def test_post_failed_only_through_slack(monkeypatch):
 
 
 # ---------------------------------------------------------------- command
+@pytest.fixture(autouse=True)
+def _config_home(tmp_path, monkeypatch):
+    """The command output reads the profiles folder (program check): a temp one."""
+    monkeypatch.setenv("AGENTBOX_CONFIG_HOME", str(tmp_path / "cfg"))
+
+
 def script(tmp_path, body):
     f = tmp_path / "hook.sh"
     f.write_text("#!/bin/sh\n" + body)
@@ -437,3 +443,33 @@ def test_json_has_prune_only_when_a_prune_ended_in_the_window():
     assert "prune" not in json.loads(report_outputs.render_json(r))
     r.prune = PRUNE
     assert json.loads(report_outputs.render_json(r))["prune"] == PRUNE
+
+
+def test_command_in_a_rw_mount_is_not_run(tmp_path):
+    ran = tmp_path / "ran"
+    sh = script(tmp_path, f"touch {ran}\n")
+    (tmp_path / "cfg" / "profiles").mkdir(parents=True)
+    (tmp_path / "cfg" / "profiles" / "p.toml").write_text(
+        f'[[mount]]\nhost = "{tmp_path}"\nmode = "rw"\n'
+    )
+    cfg = paths.Config(report_command=(sh,))
+    with pytest.raises(report_outputs.OutputError) as e:
+        report_outputs.OUTPUTS["command"].deliver("{}", cfg)
+    assert str(e.value).startswith("report_command not run: rw mount of profile p (")
+    assert not ran.exists()
+    assert report_outputs.command_refusal(cfg) == str(e.value)
+    (tmp_path / "cfg" / "profiles" / "p.toml").write_text(
+        f'[[mount]]\nhost = "{tmp_path}"\nmode = "ro"\n'
+    )
+    assert report_outputs.command_refusal(cfg) is None
+    report_outputs.OUTPUTS["command"].deliver("{}", cfg)
+    assert ran.exists()
+
+
+def test_host_notes_follow_the_summary_and_are_escaped_for_slack():
+    r = report([fire()])
+    r.host_notes.append("report_command not run: <x> & y")
+    text = report_outputs.render_text(r, slack=True).splitlines()
+    assert text[1] == "report_command not run: &lt;x&gt; &amp; y"
+    assert report_outputs.render_text(r).splitlines()[1] == "report_command not run: <x> & y"
+    assert "host_notes" not in report([fire()]).as_dict()

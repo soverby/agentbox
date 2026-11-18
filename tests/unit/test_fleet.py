@@ -1887,3 +1887,76 @@ def test_an_unreadable_prune_file_is_ignored(world):
 def test_the_report_does_not_make_the_update_directory(world):
     run_report(world)
     assert not (world.state / "_update").exists()
+
+
+# -------------------------------------------- report_command program check (PLAN §2.8)
+def report_hook_in_rw_mount(w, tmp_path):
+    out = tmp_path / "hook.json"
+    hook = tmp_path / "proj" / "hook.sh"
+    hook.parent.mkdir()
+    hook.write_text(f"#!/bin/sh\ncat > {out}\n")
+    hook.chmod(0o755)
+    (w.cfg / "profiles" / "odin.toml").write_text(
+        f'[[mount]]\nhost = "{tmp_path / "proj"}"\nmode = "rw"\n'
+    )
+    return hook, out
+
+
+def test_refused_report_command_is_not_run_and_the_report_says_so(cli_world, capsys, tmp_path):
+    from agentbox import cli
+
+    two_jobs(cli_world)
+    hook, out = report_hook_in_rw_mount(cli_world, tmp_path)
+    cli_world.config(
+        'notify_webhook_secret = "HOOK"\nreport_outputs = "stdout,slack,command"\n'
+        f'report_command = "{hook}"\n'
+    )
+    assert cli.main(["schedule", "report", "--post"]) == 0
+    printed = capsys.readouterr().out
+    assert not out.exists()  # the command did not run
+    want = f"report_command not run: rw mount of profile odin ({tmp_path / 'proj'}) holds "
+    lines = printed.splitlines()
+    assert lines[0].startswith("⚠️ 1 of 2") and lines[1].startswith(want)
+    [(_, text)] = cli_world.posts
+    assert text.splitlines()[1].startswith(want)
+    assert "fleet report delivered: stdout, slack" in printed
+    assert (fleet.report_dir() / "last.json").exists()  # the report was made and delivered
+
+
+def test_refused_report_command_shows_in_json_as_host_notes(cli_world, capsys, tmp_path):
+    from agentbox import cli
+
+    two_jobs(cli_world)
+    hook, out = report_hook_in_rw_mount(cli_world, tmp_path)
+    cli_world.config(f'report_outputs = "json,command"\nreport_command = "{hook}"\n')
+    assert cli.main(["schedule", "report", "--post"]) == 0
+    text = capsys.readouterr().out
+    d = json.loads(text[: text.rindex("}") + 1])
+    assert not out.exists() and d["scheduled"] == 2
+    [note] = d["host_notes"]
+    assert note.startswith("report_command not run: rw mount of profile odin (")
+
+
+def test_refused_report_command_as_the_only_output_fails_the_report(cli_world, capsys, tmp_path):
+    from agentbox import cli
+
+    two_jobs(cli_world)
+    hook, out = report_hook_in_rw_mount(cli_world, tmp_path)
+    cli_world.config(f'report_outputs = "command"\nreport_command = "{hook}"\n')
+    assert cli.main(["schedule", "report", "--post"]) == 1
+    printed = capsys.readouterr().out.strip()
+    assert printed.startswith("🚦 fleet report FAILED: report_command not run: rw mount of profile")
+    assert not out.exists() and not (fleet.report_dir() / "last.json").exists()
+
+
+def test_allowed_report_command_has_no_host_notes(cli_world, capsys, tmp_path):
+    from agentbox import cli
+
+    two_jobs(cli_world)
+    hook, out = report_hook_in_rw_mount(cli_world, tmp_path)
+    (cli_world.cfg / "profiles" / "odin.toml").write_text(
+        f'[[mount]]\nhost = "{tmp_path / "proj"}"\nmode = "ro"\n'
+    )
+    cli_world.config(f'report_outputs = "command"\nreport_command = "{hook}"\n')
+    assert cli.main(["schedule", "report", "--post"]) == 0
+    assert "host_notes" not in json.loads(out.read_text())

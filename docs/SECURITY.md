@@ -91,6 +91,17 @@ Safe practice:
 6. Do not start host Claude Code in the folder before you check `.claude/`
    and `.mcp.json`.
 
+**The CLI itself.** agentbox starts its own host commands (`git`, `docker`,
+`docker compose`, the Keychain and 1Password tools, and the others) with
+the working directory `/`, also when you start agentbox in a mount. So a
+`.git` or other per-folder config that the agent plants in the mount does
+not change them.
+Host `git` also runs without inherited repository variables such as
+`GIT_DIR`. One exception: `stack run` runs your command in the stack
+directory, on purpose. Enforced in `cli/agentbox/docker.py` and `cli/agentbox/box.py`; a
+unit test fails when a process call in the CLI does not name its working
+directory.
+
 **Detection.** The CLI snapshots the host-executed config in each `rw`
 mount before each session and headless run, scans again at the end, and
 warns about every change (`cli/agentbox/hostscan.py`; called from
@@ -175,13 +186,28 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
 - The CLI records each mount realpath. A changed realpath stops `up` until
   the user runs `--accept-mount-change`. A mount path that goes through a
   symlink inside another `rw` mount is always refused.
+- Prompt and command files. The host reads the file that you give to
+  `run`, `schedule add`, or `schedule edit`, and sends its bytes into the
+  box. When the file is in a `rw` mount, the agent can replace it with a
+  symlink to a host file (for example an SSH key), a FIFO, or a large file.
+  The CLI reads these files with one reader. The reader resolves the path
+  itself with folder descriptors, opens the file one time with
+  `O_NOFOLLOW | O_NONBLOCK`, and reads only a regular file of at most 1 MiB.
+  It hashes and sends the same bytes. When the path goes into a `rw` mount
+  of the profile, the file must be inside that mount. A symlink out of the
+  mount is refused, also into another mount of the same profile. A refusal
+  sends nothing and stores nothing. A file in a `rw` mount that passes the
+  rule gets a warning (residual risk 24).
 - Enforced in: `cli/agentbox/profile.py` (`check_mount_host`,
   `rw_deny_paths`, `code_mount_problem`), `cli/agentbox/mountstate.py`
   (`symlink_problems`, nested mounts),
-  `cli/agentbox/compose.py`.
+  `cli/agentbox/compose.py`, `cli/agentbox/srcfile.py` (prompt and command
+  files).
 - Proved by: doctor 10 (only declared mounts; `ro` refuses writes), unit
-  tests `tests/unit/` (symlink, `..`, trailing slash, descendant cases),
-  smoke P3.
+  tests `tests/unit/` (symlink, `..`, trailing slash, descendant cases;
+  prompt and command files: `test_review_prompt_files.py`,
+  `test_srcfile.py`), smoke P3. The prompt file reader runs on the host, so
+  it has no doctor check.
 
 ### T2: network
 
@@ -245,8 +271,27 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
   only in the environment of the command that you name, with no shell. They
   are never a file, never in argv, and never in output; errors are scrubbed
   of the value. The scope `agentbox/_stack/<name>` is separate from every
-  profile and from `_shared`, and the notification webhook is refused. No box
-  and no new network path is involved.
+  profile and from `_shared`. An explicit `ref` in the manifest cannot name
+  an item in the agentbox namespace: not `_shared`, not a profile (this
+  includes the 1Password service-account token), and not a stack item. The
+  check covers every ref form (`keychain:`, `op://`, `env:`) under every
+  backend, and it ignores case. One limit: the check does not recognise an
+  `op://` ref that names the item by its 1Password ID. The notification
+  webhook is refused.
+- Limits of stack secrets. An agent that can write the stack directory (a
+  stack directory in a `rw` mount) can do these things at the next
+  `stack run`:
+  - Set `[stack] name` to the name of another stack. The manifest chooses
+    its own stack name, so its default refs (`NAME = {}`) then read the
+    items of that stack. The profile and `_shared` items stay out of reach.
+  - Name an item outside the agentbox namespace in an explicit ref. The
+    command gets its value.
+  - Change the compose files that `stack run` starts, for example to
+    bind-mount host paths. This is worse than the two items above.
+
+  Do not put a stack directory in a `rw` mount. Read the manifest and the
+  compose files before `stack run`. No box and no new network path is
+  involved.
 - Per-box random tokens (router master key, `MCP_GATEWAY_TOKEN`) and the
   HMAC key for the secret-set label are 0600 files in the state directory.
   The tokens rotate at `down`.
@@ -341,21 +386,43 @@ Enforced in: `cli/agentbox/compose.py` (services, networks, fixed IPs),
   this property is host code. Doctor 11 shows that the agent holds only its
   own declared secrets.
 
-### Fire hook (host side)
+### Fire hook and report command (host side)
 
 Not a box property. When the owner sets `fire_command` in `config.toml`, the
 host runs that program at the end of each scheduled fire, with the fire's
-result as JSON on stdin. No profile, job, or box can set it. Without the
-setting, no process starts. agentbox adds no secret to the hook's environment
-or payload. The `detail` and `message` keys are untrusted box output, and the
-CLI does not scrub them of secret values: a secret that the box prints as its
-last line reaches the hook, so the consumer must treat them as data. The hook
-has no shell, a time limit, and its own session. A failure never changes the
-exit code of the fire. `schedule run-now` and `schedule _fire` refuse to run
-when `AGENTBOX_FIRE_HOOK` is set, so a hook cannot chain fires. Enforced in
-`cli/agentbox/firehook.py` and `cli/agentbox/cli.py` (`_in_fire_hook`, the
-refusal in `run-now` and `_fire`). Proved by unit tests; there is no doctor check,
-because this property is host code.
+result as JSON on stdin. When the owner sets `report_command` and the
+`command` output, the fleet report runs that program. No profile, job, or box
+can change these settings. But a box can change each file in its `rw` mounts,
+and the host runs the program with the rights of the user. So, before it runs
+either command, the CLI checks each path of the command against the `rw`
+mounts of all profiles: the program, each folder and symlink on the way to
+it, its realpath, the words of its `#!` line, and each other word of the
+command, read as a path. When one of these is in a `rw` mount, or when a
+profile file cannot be read, the CLI does not run the command. The fire keeps
+its exit code and records `hook` as `error: refused: <reason>` (job log,
+`last.json`, `schedule ls`). The fleet report shows `report_command not run:
+<reason>`. `schedule add` and `schedule edit` warn. Doctor 23 fails.
+
+The check does not cover the files that the program loads at run time from
+other places: modules that it imports, its config files, and programs that it
+finds on `PATH`. It does not see a path inside a shell string or a joined
+option such as `-I/path`. A box that can write one of those can still change
+what the host runs (residual risk 25). Keep the program and all that it loads
+outside every `rw` mount, and name the program directly as the first word of
+the command, not inside a shell string.
+
+Without the setting, no process starts. agentbox adds no secret to the hook's
+environment or payload. The `detail` and `message` keys are untrusted box
+output, and the CLI does not scrub them of secret values: a secret that the
+box prints as its last line reaches the hook, so the consumer must treat them
+as data. The hook has no shell, a time limit, and its own session. A failure
+never changes the exit code of the fire. `schedule run-now` and `schedule
+_fire` refuse to run when `AGENTBOX_FIRE_HOOK` is set, so a hook cannot chain
+fires. Enforced in `cli/agentbox/hostcmd.py` (the program check),
+`cli/agentbox/firehook.py`, `cli/agentbox/report_outputs.py`, and
+`cli/agentbox/cli.py` (`_in_fire_hook`, the refusal in `run-now` and `_fire`).
+Proved by unit tests (`tests/unit/test_hostcmd.py`, `test_schedule.py`) and by
+doctor 23 for the program check.
 
 ### Doctor on every session
 
@@ -419,7 +486,9 @@ agentbox does not solve these risks. It documents them.
     egress container rotates `egress.log` above 20 MB and truncates it above
     30 MB (`images/egress/entrypoint.sh`). An agent can therefore push old
     denials out of the log. `agentbox denied` reads at most the last 16 MB
-    of each file and at most 5,000 hosts (`cli/agentbox/denied.py`).
+    of each file and at most 5,000 hosts (`cli/agentbox/denied.py`). A log
+    line that it cannot parse does not stop it: it skips the line and shows
+    the number of skipped lines.
 16. **Pinned boxes keep running.** `agentbox up` and interactive sessions
     pin the box until `agentbox down`. A process that the agent leaves in a
     pinned box keeps running, with the secrets and network access of the
@@ -451,7 +520,8 @@ agentbox does not solve these risks. It documents them.
     disk.
 21. **`agentbox denied` offers names that the agent chose.** An agent can
     request a lookalike or attacker-owned domain so that you allow it. Allow
-    only names that you know.
+    only names that you know. The command offers only plain ASCII host
+    names, never a name with a leading `.` (a wildcard entry).
 22. **Scheduled-run notifications show agent text.** With
     `notify_webhook_secret` set, the last line of each run's transcript goes
     to your Slack channel, as capped and escaped plain text. A prompt-injected
@@ -463,6 +533,37 @@ agentbox does not solve these risks. It documents them.
 23. **A copy of the webhook URL under another item.** Delivery compares store
     items, not values. If you store the same URL twice and declare the copy
     in a profile, the box gets it, and the box can post to your channel.
+24. **A prompt or command file in a `rw` mount.** The agent can change the
+    text of the file before your next `run`, `schedule add`, or `schedule
+    edit`. For example, it can add instructions to its own next prompt, or
+    change a command job's script. The CLI warns about such a file. The
+    reader keeps the file inside the mount, so the agent cannot make the
+    host read another file. A schedule keeps the copy that it took; `schedule
+    ls` warns when the source changes. The mount rule uses only the `rw`
+    mounts of the profile that you name: a file in a `rw` mount of another
+    profile counts as outside every mount. So the agent of that other
+    profile can make the file a symlink, and the reader follows it to any
+    host file that you can read and sends that file into the box that you
+    named. Keep prompt and command files outside `rw` mounts.
+25. **Code that a host command loads.** The program check of the fire hook
+    and `report_command` covers the paths in the command and the `#!` line
+    of the program. It does not cover:
+    - files that the program loads at run time: imported modules, config
+      files, programs that it finds on `PATH`, or the `#!` line of an
+      interpreter that is itself a script;
+    - a path inside a word in another form, for example `-I/path`,
+      `-c/path`, `a:b`, or a shell string such as
+      `sh -c "cd / && /mount/x"`;
+    - a hard link to the program inside a mount (a box cannot make one to
+      a file outside its mounts, but you can);
+    - a box that still runs with mounts from a profile file that you
+      changed or deleted after the box started: the check reads only the
+      current files.
+
+    If one of these is in a `rw` mount, the box can change what the host
+    runs. Name the hook program directly as the first word of the command.
+    Do not wrap it in a shell string. Stop and start a box again after you
+    change its mounts.
 
 ## Supply chain
 

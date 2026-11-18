@@ -209,7 +209,8 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
   non-root user protects system paths (doctor 16).
 - `/home/agent` is a per-profile named volume (logins, caches, config).
 - Git setup at `up`: the CLI copies host `user.name`/`user.email` into the
-  box `~/.gitconfig`, sets `url."https://github.com/".insteadOf
+  box `~/.gitconfig` (host git runs from `/`, §2.3), sets
+  `url."https://github.com/".insteadOf
   git@github.com:` (port 22 is blocked), and runs `gh auth setup-git` so
   `git push` uses `GH_TOKEN`.
 - The container runs `sleep infinity` under `init`. All agent processes start
@@ -266,6 +267,19 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
 - A blocked domain is fixed in one command: `agentbox denied` lists recent
   denials from the log and offers to allow each; `agentbox allow <domain>`
   adds it to the profile and reloads squid.
+- The agent controls the URL that squid logs. So `agentbox denied` treats
+  each log line as hostile input:
+  - No log line can make it fail. A denied line from the agent that it
+    cannot parse (a URL that the URL parser refuses, a bad time stamp, any
+    other error) is skipped and counted. The command prints only the count
+    of skipped lines, never the line.
+  - It offers a host for `allow` only when the host is a plain host name
+    as the agent sent it: ASCII only (no case folding of non-ASCII
+    letters), no leading `.` (that is a wildcard entry for squid), and
+    valid by the allowlist rules (labels `a-z0-9-` of 1 to 63 characters,
+    at least two labels, at most 253 characters, no wildcard, control
+    character, IP literal or local name). A host that the log width cap may
+    have cut is not offered. Other hosts are listed with the reason.
 
 ### 2.3 Host CLI (`cli/agentbox/`, Python stdlib only, host Python ≥ 3.11)
 
@@ -275,6 +289,35 @@ installed from). Profiles live in
 `~/.config/agentbox/profiles/<name>.toml`; state (generated config, logs,
 transcripts) in `~/.local/state/agentbox/<name>/`. The CLI works from any
 directory.
+
+Host processes: the CLI starts every host process (`git`, `docker`,
+`docker compose`, `security`, `op`, `gh`, `launchctl`, `crontab`, `open`,
+`sysctl`, `pmset`, the fire hook, `report_command`, a command job) with the
+working directory `/`. A session usually starts in a `rw` mount, and the
+agent can write that folder. The rule: no host process starts in a folder
+that a box can write. A tool that looks for files in its working directory
+then finds what the agent planted there. Host git does repository
+discovery from it (a `.git` file with `gitdir:` points git at any path; a
+config line that git cannot parse makes it fail), and other tools look up
+per-directory config. No box can write `/`. `docker.run` uses `/` as its
+default. (`docker compose` with an absolute `-f` reads `.env` from the
+project directory, the directory of the first `-f` file, not from the
+working directory.)
+
+- Host `git config --global --get` (the git identity at `up`) also runs
+  without the inherited variables that point git at a repository
+  (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`,
+  `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+  `GIT_NAMESPACE`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`), and with
+  `GIT_CEILING_DIRECTORIES=/`. A `GIT_DIR` that points into a mount makes
+  git read that config also from `/`. The ceiling is a second layer: from
+  `/` git has no parent to search.
+- Paths that the CLI gives to these processes are absolute.
+  `AGENTBOX_REPO`, `AGENTBOX_CONFIG_HOME` and `AGENTBOX_STATE_HOME` are
+  made absolute against the start directory when the CLI reads them.
+- Exception: `stack run` execs the owner's command in the stack directory
+  (§2.11): the owner names the directory and the command.
+- A unit test fails when a process call in the CLI does not name `cwd`.
 
 Profile resolution: commands take `[profile]`; if it is omitted, the CLI uses
 the profile whose mount contains the current directory, and starts the agent
@@ -351,6 +394,75 @@ LLM (a data fetch) or that starts its own `claude -p` (a pipeline).
   command job needs no particular agent in `[box] agents`.
 - Sessions never start through a login shell (`bash -l`): Ubuntu's
   `~/.profile` would put `~/.local/bin` before system `PATH` entries.
+
+Prompt and command files (`run`, `schedule add`, `schedule edit`, and the job
+copy at a fire). The file can be in a `rw` mount, where the agent can replace
+it with a symlink, a FIFO, or a large file. One reader reads the file for all
+of these (`cli/agentbox/srcfile.py`):
+
+- Read once. The reader opens the file one time and reads it one time. The
+  CLI hashes these bytes, records the hash (`prompt_sha256`, `cmd_sha256`,
+  `source_sha256`), and sends or stores the same bytes. It never opens the
+  file again. A run sends the bytes on stdin from an unlinked temporary file
+  in its run folder.
+- Walk. The reader resolves the path itself, one name at a time, from `/`. A
+  relative path starts at the current folder. For each folder it holds an
+  open descriptor (`openat` with `O_DIRECTORY | O_NOFOLLOW`, plus
+  `O_SEARCH` where Python has it: macOS, and musl Linux, where it equals
+  `O_PATH`). It reads each symlink with `readlinkat` and follows the target
+  in the same walk, at most 40 symlinks. A `..` goes back to the folder that
+  the walk came from. A name followed by `/` or `/.` must be a folder, so
+  `file.md/` is refused (the kernel also answers `ENOTDIR`). A resolved path
+  with a control character (newline, CR, tab, ESC, C1, U+2028, U+2029) is
+  refused: the CLI shows `source` and `prompt_file` as text later.
+- The file. `lstat` in its folder must show a regular file: a FIFO, device,
+  socket, or folder is refused before any open. Then one `open`
+  (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`) relative to the folder descriptor.
+  `fstat` of the descriptor must show a regular file with the same device and
+  inode as the `lstat`, and a size of at most `SOURCE_MAX` (1 MiB). The reader
+  reads at most `SOURCE_MAX` + 1 bytes and refuses a longer file.
+- Mount rule. The reader gets the device and inode of the root of each `rw`
+  mount of the profile. When the walk enters one of these roots (through the
+  path as written or through a symlink), the walk touches that mount. The
+  file must be inside every mount that the walk touched: each such root must
+  be in the folder chain of the file at the end of the walk. So a symlink
+  from a `rw` mount to a path outside that mount is refused, in the last name
+  or in a parent folder. A symlink into another mount of the same profile is
+  refused too: name that path directly. A `..` that leaves a touched mount is
+  refused.
+- Outside every `rw` mount the mount rule does not apply. A file outside all
+  mounts, a file in a `ro` mount, and the user's own symlinks to such files
+  work: the walk follows them. The file checks (regular file, size, read
+  permission) still apply.
+- No gap between check and open. Each step works on the folder descriptor
+  that the walk checked, not on a path. When the agent swaps a folder for a
+  symlink after the walk opened it, the walk keeps the old folder. When the
+  agent swaps the file, the `open` fails (`O_NOFOLLOW`) or the device and
+  inode differ, and the reader refuses. Limits: (1) the rule trusts the
+  kernel: the agent cannot move a folder from a `rw` mount to a place outside
+  it (it cannot name such a place, and a rename across a mount boundary
+  fails). (2) A hard link shares the inode of its target; the agent cannot
+  make a link to a file outside its mounts. (3) Without `O_SEARCH` (glibc
+  Linux) the folder open needs read permission, so a folder that the user
+  can search but not read is refused there. (4) Only the `rw` mounts of the profile that the command names
+  count. A file in a `rw` mount of another profile is outside every mount
+  for this rule.
+- A refusal is one line on stderr and exit 1: `cannot read prompt file <path>:
+  <reason>` (or `command file`). Nothing goes to the box and nothing is
+  stored. Names in the message (path names and symlink targets) can come from
+  the agent: the reader shows each one as one line, with every control,
+  format, and line separator character as a visible escape, and cuts it at
+  240 characters. A fire writes the same line to the job log, `last.json`,
+  the notification, and the hook payload.
+- A file in a `rw` mount that passes the rule gives a warning: the agent can
+  change its text. It is not refused, so jobs whose source is a plain file
+  in a `rw` mount keep working.
+- A fire reads the job copy in the state folder with the same reader. The
+  state folder is never in a mount (denylist), so only the file checks apply.
+  A job copy over `SOURCE_MAX` (possible only for a job added before this
+  rule) fails its fire with the same message; add the job again with a
+  smaller file.
+- The job copy drift check (§2.8, `schedule.read_source`) does not change.
 
 Profile file — what `agentbox init foo --mount ~/Projects/foo` writes:
 
@@ -786,6 +898,94 @@ third-party router.
   the hook runs after the notify post; then the one rewrite and the one
   history line carry both fields. With the hook unset: no `hook` field, no
   process.
+- Program check (fire hook and `report_command`, §2.8). The host runs these
+  commands with the rights of the user, so a box must not be able to change
+  the code that they start. One function (`hostcmd.check`) does the check
+  at every place below. It refuses the command when a path of the command
+  is in a `rw` mount of any profile, not only of the profile that fires.
+  - Paths of the command: the program (the first word); each word of the
+    `#!` line of the program (the first 4096 bytes, read only from a
+    regular file); each other word of the command. For a word `-x=VALUE` or
+    `--name=VALUE`, VALUE is a path too. A word is read as a path: an
+    absolute word as it is, `~` and `~/` expanded, any other word relative
+    to `/` (the working directory of the command). So a script for an
+    interpreter and a folder given to a path option (for example
+    `--directory D` before `-m`) are checked. A path is checked also when
+    it does not exist, because a box can make a missing file in its mount.
+    A word that is not a path (an option, a module name) gives a path such
+    as `/-m` that no mount holds.
+  - Mounts: each `[[mount]]` whose `mode` is not exactly `ro` (so `RO` and
+    `ro ` count as writable), in each profile file. Profile files: each
+    entry of the profiles folder whose name ends in `.toml` without regard
+    to case (`x.TOML` too: on a case-insensitive disk `agentbox up x` opens
+    it). A symlink is followed, as the loader does. An entry that is not a
+    regular file (a folder, a FIFO, a device, a broken symlink) cannot be
+    checked. Files in a subfolder such as `retired/` and names such as
+    `x.toml.bak-1` are not profiles and are not read: the loader never
+    opens them. A name that starts with `.` (an editor lock file such as
+    `.#x.toml`, an AppleDouble file such as `._x.toml`) is not read: a
+    profile name cannot start with `.`, so no box can load it. A profile file is opened without blocking, must be a
+    regular file when open, and is read up to 1 MiB; a larger file cannot
+    be checked. The check reads the TOML only, not the full schema: a
+    profile that fails another schema rule still counts. The mount path
+    gets `~` and `~/` expanded, then the realpath (as
+    `code_mount_problem`).
+  - Rule: the check follows the lookup of each path one name at a time,
+    through each symlink. It refuses when the final realpath, or a real
+    folder that holds a name on the way (each folder of the path and the
+    folder of each symlink), is the same as or inside the realpath of a
+    `rw` mount. So these refuse: a program in a mount; a program whose
+    realpath is in a mount; a symlink in a mount, also one that points out
+    of the mount; a mount that is a parent of the program's folder; a
+    `rw` mount inside a `ro` mount when the path is in the `rw` one. A
+    mount below a folder of the path that does not hold the path is
+    allowed (for example a `ro` repository with a `rw` data folder). The
+    check does not stop at folders that only root can write: no `rw`
+    mount can be `/`, `/Users`, `/home`, or `$HOME` (§2.3), so these never
+    match. Two compares, and either one refuses: (1) by identity, the
+    device and inode of each real folder on the way and of the final file
+    against those of each mount root that exists, so two spellings of one
+    folder (case, Unicode NFC and NFD, firmlinks) match; (2) by text,
+    which also covers a mount root that does not exist. On macOS the text
+    compare ignores case and compares NFD-normalised text.
+  - Cannot check: a profile file that cannot be read or is not valid
+    TOML, a mount entry that has no string `host`, a `~user` or relative
+    `host`, more than 40 symlinks or more than 4096 names in one lookup
+    (a longer path cannot be opened: the limit keeps the check fast), a
+    program that is not an absolute path, a profiles folder that cannot be
+    listed, or a profile entry that is not a regular file or is larger
+    than 1 MiB. Then the
+    command is refused and the reason names the cause. Reason: a box that
+    started before the file changed keeps its mounts, and agentbox cannot
+    see them in a broken file.
+  - Not covered (the owner's responsibility): files that the program loads
+    at run time from other places (imports, modules on `PYTHONPATH`, config
+    files, a program that `env` or a shell finds on `PATH`, the `#!` line
+    of an interpreter that is itself a script); a path inside a word in
+    another form (`-I/path`, `-c/path`, `a:b`, or a shell string such as
+    `sh -c "cd / && /mount/x"`); a hard link to
+    the program inside a mount (a box cannot make one to a file outside its
+    mounts); a box that still runs with mounts from a profile file that was
+    deleted or changed after it started. Keep the program and all that it
+    loads outside every `rw` mount, and name the program directly as the
+    first word, not inside a shell string.
+  - Reason text: one line, `rw mount of profile <name> (<host>) holds
+    <path> (<what>)` or `cannot check: <cause>`, plus `(and N more)` when
+    there are more; control, format, and line separator characters shown
+    as `\xNN` or `\uNNNN`; at most 300 characters. The profile name comes
+    first and the count is never cut, so a long path cannot hide them.
+  - At each fire: the check runs just before the hook, only when
+    `fire_command` is set (cost: one read of each profile file, no cache).
+    Refused: the hook does not run; `hook` in `last.json` (or
+    `skipped.json`) and in the history line is `"error: refused: <reason>"`;
+    one line in the job log; `schedule ls` and `run-now` show it as for
+    other hook failures. The outcome and the exit code of the fire do not
+    change. The Slack notification does not show it: the post is sent
+    before the hook and never holds the hook result.
+  - `schedule add` and `schedule edit` print one warning when the check
+    refuses `fire_command`. The job is still added or changed.
+  - `up` and session start do not run the check (no cost there).
+  - Doctor 23 (§4) runs the check for both keys.
 - The box does not need to run between jobs.
 - Each fire records how it started, as `trigger` in `last.json` and
   `history.jsonl`: `"schedule"` (launchd or cron) or `"run-now"`.
@@ -794,9 +994,11 @@ third-party router.
   `message`). A row without `trigger` (older rows) counts as `"schedule"`.
   The variable is not in `PASS_ENV`, so a box or a user shell cannot set it
   for a scheduled fire.
-- `schedule add` and `schedule edit` store `source` in `job.json`: the
-  resolved absolute path of the `--prompt-file` or `--cmd-file` that they
-  copied, and `source_sha256`, the SHA-256 of the copied bytes. A job from
+- `schedule add` and `schedule edit` read the `--prompt-file` or
+  `--cmd-file` with the reader of §2.3 (Prompt and command files). They store
+  `source` in `job.json`: the resolved absolute path of the file that they
+  copied (the path that the reader walked to), and `source_sha256`, the
+  SHA-256 of the copied bytes. A job from
   before this change has no `source`. `schedule ls` warns when the source
   file is gone or its SHA-256 differs from the job file
   (`prompt.md`/`command.sh`): "job copy differs from <source>; run
@@ -1045,7 +1247,14 @@ Missed causes, in this order (first match wins):
     `paths.py` (no import of `report_outputs` there; the registry asserts
     that its names equal that tuple). Default `slack`.
   - `report_command`: split with `shlex.split`; the first word must be an
-    absolute path.
+    absolute path. The program check of §2.7 applies. With `--post` and
+    `command` in `report_outputs`, when the check refuses the command, the
+    command does not run. The report then has the line `report_command
+    not run: <reason>` after the summary (text and Slack forms; JSON key
+    `host_notes`). The other outputs deliver as usual, and the exit code
+    is 0. When `command` is the only output, nothing is delivered: the
+    report fails (exit 1) with that reason. The `command` output also does
+    the check itself before it runs the command.
   - `report_investigator`: a profile name.
 - `--post` with `slack` and no `notify_webhook_secret`: the report fails
   (exit 1) and prints the FAILED line to stdout.
@@ -1366,12 +1575,42 @@ the existing Keychain backend, for any directory with a manifest.
   under DIR (not above it).
 - Scope `_stack/<name>`: items `agentbox/_stack/<name>/<NAME>`, owned
   (base64 envelope, §2.4). It is distinct from every profile scope and from
-  `_shared`; a stack cannot read a profile's or the shared items by default
-  ref. The reserved-name list of §2.4 applies to the manifest, plus
+  `_shared`; a stack cannot read a profile's or the shared items, by default
+  ref or by explicit ref (next item). The reserved-name list of §2.4 applies to the manifest, plus
   `COMPOSE_*` and `DOCKER_*` (any case: they would steer compose or the
   docker client in the command `stack run` execs), and
   `notify_webhook_secret` is refused by the same `collect` rule (compared by
   item key).
+- Explicit refs and the agentbox namespace: the manifest is in a project
+  directory. An agent can write it when that directory is in a `rw` mount,
+  or a cloned repository can bring it. So an explicit `ref` must not name an
+  item in the namespace of the configured `secret_prefix`. The check looks
+  at the item, not at the configured backend: every ref form is checked
+  under every backend.
+  - `keychain:<service>`: refused when the service starts with
+    `<prefix>/`.
+  - `op://<vault>/<item>/<field>`: refused when the item starts with
+    `<prefix>-` (the op form of every scope, §2.4), in any vault. `%XX` in
+    the item is decoded first.
+  - `env:<VAR>`: refused when the variable starts with the env form of
+    `<prefix>/` (`AGENTBOX_` for `agentbox`).
+  - The compare uses NFKC and ignores case. It can refuse more than the
+    store would match, never less.
+  This covers `_shared`, every profile (also a profile that does not exist
+  yet), the op service-account token item (a Keychain item in the profile
+  scope), and the scopes of all stacks. An explicit ref cannot name the
+  item of another stack. Limit: the manifest also sets `[stack] name`, and
+  the default ref (`NAME = {}`) takes its scope from that name. So a
+  manifest that an agent can write can choose the name of another stack
+  and read that stack's items through default refs. The profile and
+  `_shared` scopes stay out of reach. To bind a stack name to its
+  directory is a separate design change. The stack's own scope is also
+  refused as an explicit ref: the default ref (`NAME = {}`) already names it, and one
+  rule with no exception has no gap where two names map to one item (the
+  `env:` form maps `-`, `.` and `/` to `_`). A ref outside the namespace
+  (for example `keychain:massive-api-key`) loads as before. The webhook
+  refusal comes first and keeps its own message. Limit: an `op://` ref that
+  names the item by its 1Password ID, not by its name, is not recognised.
 - Commands (§2.3 table):
   - `agentbox secret set|rm --stack <name> <NAME> [--stdin]`: the stack
     scope for the existing secret commands. `secret ls --stack <name>`
@@ -1432,7 +1671,8 @@ the existing Keychain backend, for any directory with a manifest.
 ```text
 cli/agentbox/          host CLI (stdlib), pyproject.toml
                        fleet.py (§2.8 report facts), report_outputs.py (§2.8 outputs)
-                       firehook.py (§2.7 fire hook), pyupdate.py and updatelock.py (§2.9)
+                       firehook.py (§2.7 fire hook), hostcmd.py (§2.7 program check)
+                       pyupdate.py and updatelock.py (§2.9)
                        prune.py (§2.10 image pruning), stack.py (§2.11 stack secrets)
 images/agent/          Dockerfile, entrypoint, with-secrets, managed-mcp.json, versions.env
 images/egress/         squid.conf template
@@ -1515,6 +1755,13 @@ runs once the repo has a GitHub remote — until then Linux is untested). Every
     `report_investigator` is set, the investigator profile passes the
     safety check; when the report job is installed, it is loaded (or in the
     crontab). SKIP when neither applies.
+23. Host commands (host-level, once per `doctor` call, §2.7): `fire_command`
+    and `report_command` pass the program check. FAIL names the key, the
+    path, the profile, and the mount, or why the check cannot run. PASS
+    when each key that is set passes. SKIP when neither key is set. The
+    Python update job does not run 22 or 23: its scratch doctor runs only
+    the box checks (`doctor.full`), so a FAIL of 22 or 23 cannot roll back
+    a pin (§2.9).
 
 ## 5. Phases
 
@@ -1613,7 +1860,12 @@ P6; P7 needs P3.
 - h1: fire hook (`fire_command`, §2.7): a host command gets each fire's outcome as JSON on stdin, for external triage. Host-side, owner-configured, no box change, no new network path; agentbox adds no secret to the payload (`detail` and `message` are unscrubbed box output, §2.7).
 - p1: Python line and patch updates (§2.9, §2.1, §2.3): `PYTHON_LINE`, daily `update --python-patch` host job with Slack posts, uv coupling, `--python-line` with an offline lock check. After the 1.1.1 regression (3.15). Host-side; no box isolation change.
 - s1: stack secrets (§2.11, §2.3): `agentbox stack ls|run` and `secret --stack`: Keychain secrets for plain Compose stacks on the host, delivered through Compose `environment:` secrets, never a file. For containerized-010 (finance-030). Host-side; no box isolation change.
+- r6: prompt and command file reader (§2.3, §2.7): one reader for `run`, `schedule add`, `schedule edit`, and the fire's job copy. One walk with folder descriptors, one `O_NOFOLLOW | O_NONBLOCK` open, regular file, 1 MiB cap, the same bytes hashed and sent; a path through a `rw` mount must end in that mount. Host-side; closes a T1 gap; no box change.
+- s2: stack manifest refs (§2.11): an explicit `ref` in a manifest must not name an item in the agentbox namespace (`_shared`, any profile, any stack), in any ref form, under any backend. Host-side; no box isolation change.
+- w1: host processes (§2.3): every host process that the CLI starts runs with the working directory `/`; host git also runs without inherited repository variables. Host-side; no box isolation change.
+- d1: `agentbox denied` (§2.2): a log line that cannot be parsed is skipped and counted, never an error; a host is offered for `allow` only as a plain ASCII host name with no leading `.`. Host-side; no box isolation change.
 - p2: image pruning (§2.10, §2.3, §2.8, §2.9): every update and the daily patch job remove superseded agentbox images (keep current and one previous, and any image a container uses) and build cache unused for 24 h; `update --prune`; freed space in the record, the applied post and the fleet report. After the 2026-10-28 full Docker disk (containerized-006). Host-side; no box isolation change.
+- h2: program check for the fire hook and `report_command` (§2.7, §2.8, §4): the host does not run either command when a path of it is in a `rw` mount of any profile; doctor 23. Host-side; closes a gap where a box could change code that the host runs; no box change.
 
 ## 9. Usability balance (architect, post-review)
 

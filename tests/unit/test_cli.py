@@ -109,7 +109,8 @@ def run_box(roots, monkeypatch, up_fails=False, others=(), running=False, wait=N
     seen = {}
 
     class Popen:  # the `docker compose exec` of a headless run
-        def __init__(self, cmd, stdout, stderr, stdin):
+        def __init__(self, cmd, stdout, stderr, stdin, cwd=None):
+            seen["cwd"] = cwd
             seen["cmd"] = cmd
             seen["stdin"] = stdin.read()
             r, w = os.pipe()
@@ -389,7 +390,7 @@ def test_session_prints_host_config_changes(roots, monkeypatch, capsys):
 
     setup_running_box(roots, monkeypatch, {})
     monkeypatch.setattr(cli, "ensure_up", lambda b: None)
-    monkeypatch.setattr(cli.subprocess, "call", lambda argv: 0)
+    monkeypatch.setattr(cli.subprocess, "call", lambda argv, **kw: 0)
     snaps = iter([
         {"items": {"/w/p: .git/config [core.fsmonitor]": "missing"}, "incomplete": False},
         {"items": {"/w/p: .git/config [core.fsmonitor]": "ab12 x"}, "incomplete": True},

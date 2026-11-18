@@ -32,6 +32,7 @@ from . import (
     egress,
     firehook,
     fleet,
+    hostcmd,
     hostscan,
     images,
     launch,
@@ -46,6 +47,7 @@ from . import (
     report_outputs,
     schedule,
     secretstore,
+    srcfile,
     stack,
     term,
     updatelock,
@@ -241,7 +243,7 @@ def session(b: boxmod.Box, cmd: list[str], env: dict[str, str] | None = None) ->
         snap = b.state / "hostscan" / f"session-{os.getpid()}-{secrets.token_hex(4)}.json"
         host_scan_start(b, snap)
         try:
-            return subprocess.call(argv)
+            return subprocess.call(argv, cwd="/")  # PLAN §2.3: never a box-writable cwd
         finally:
             changes, incomplete = host_scan_end(b, snap)
             if msg := hostscan.report(changes, incomplete):
@@ -283,9 +285,10 @@ def cmd_run(args) -> int:
     b = boxmod.load(args.profile)
     timeout = schedule.parse_timeout(args.timeout) if args.timeout else None
     if cmd_file is not None:
-        rc, rd = run_headless(b, None, Path(cmd_file), None, os.getcwd(), timeout=timeout)
+        # The path as typed (a str): Path() would drop a trailing slash.
+        rc, rd = run_headless(b, None, cmd_file, None, os.getcwd(), timeout=timeout)
     else:
-        rc, rd = run_headless(b, args.agent, Path(args.prompt_file), args.model, os.getcwd(),
+        rc, rd = run_headless(b, args.agent, args.prompt_file, args.model, os.getcwd(),
                               timeout=timeout)  # fmt: skip
     print(term.clean(f"run: {rd} (exit {rc})"))
     return rc
@@ -306,10 +309,26 @@ def kill_run(b: boxmod.Box, run_id: str, proc: subprocess.Popen, all_procs: bool
         boxmod.dc(b, "exec", "-T", "agent", "sh", "-c", script, check=False, timeout=60)
 
 
+def read_job_file(path: Path | str, prof, what: str) -> srcfile.Source:
+    """A prompt or command file, read by the one safe reader (PLAN §2.3,
+    "Prompt and command files"). A refusal is a CliError (exit 1)."""
+    try:
+        src = srcfile.read(path, prof)
+    except srcfile.SourceError as e:
+        raise CliError(f"cannot read {what} file {srcfile.show(path)}: {e}") from None
+    if src.rw_mount is not None:
+        err(
+            f"warning: the {what} file {srcfile.show(src.path)} is in the rw mount "
+            f"{srcfile.show(src.rw_mount)}: "
+            "the agent in the box can change its text"
+        )
+    return src
+
+
 def run_headless(
     b: boxmod.Box,
     agent: str | None,
-    prompt_file: Path,
+    prompt_file: Path | str,
     model: str | None,
     host_dir: str,
     made: list[Path] | None = None,
@@ -320,10 +339,8 @@ def run_headless(
     agent None: a command job; `prompt_file` is the script (PLAN §2.3), `model`
     must be None. Both kinds send the file on stdin."""
     cmd_job = agent is None
-    try:
-        data = prompt_file.read_bytes()
-    except OSError as e:
-        raise CliError(f"cannot read {'command' if cmd_job else 'prompt'} file: {e}") from None
+    src = read_job_file(prompt_file, b.profile, "command" if cmd_job else "prompt")
+    data = src.data  # read once: these bytes are hashed and sent (stdin below)
     started = datetime.now(UTC).isoformat(timespec="seconds")
     if cmd_job:
         if model is not None:
@@ -334,7 +351,7 @@ def run_headless(
             "kind": "cmd",
             "argv": argv,
             "env": run_env,
-            "cmd_file": str(prompt_file.resolve()),
+            "cmd_file": src.path,
             "cmd_sha256": hashlib.sha256(data).hexdigest(),
             "started": started,
             "timeout": timeout,
@@ -351,7 +368,7 @@ def run_headless(
             "argv": argv,
             "env": run_env,
             "prompt": "stdin",
-            "prompt_file": str(prompt_file.resolve()),
+            "prompt_file": src.path,
             "prompt_sha256": hashlib.sha256(data).hexdigest(),
             "started": started,
             "timeout": timeout,
@@ -378,9 +395,13 @@ def run_headless(
             host_scan_start(b, rd / "hostscan.json")
             env = {**run_env, runsmod.RUN_ENV: rd.name}
             cmd = launch.exec_argv(b.project, str(b.compose_file), wd, argv, tty=False, env=env)
-            with transcript.open("wb") as t, prompt_file.open("rb") as stdin:
+            # stdin: the bytes read above, from an unlinked file in the private run dir
+            with transcript.open("wb") as t, tempfile.TemporaryFile(dir=rd) as stdin:
+                stdin.write(data)
+                stdin.flush()
+                stdin.seek(0)
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        stdin=stdin)  # fmt: skip
+                                        stdin=stdin, cwd="/")  # fmt: skip
                 copier = threading.Thread(target=runsmod.copy_capped, args=(proc.stdout, t),
                                           daemon=True)  # fmt: skip
                 copier.start()
@@ -507,6 +528,9 @@ def cmd_denied(args) -> int:
             f"{denied.MAX_HOSTS} hosts not listed",
             file=sys.stderr,
         )
+    if stats.get("skipped"):  # the count only, never the line (PLAN §2.2)
+        print(f"note: {stats['skipped']} denied log line(s) could not be parsed; skipped",
+              file=sys.stderr)  # fmt: skip
     if args.json:
         print(json.dumps([d.as_json() for d in items], indent=1))
         return 0
@@ -534,7 +558,9 @@ def cmd_doctor(args) -> int:
             (b.state / boxmod.PIN_FILE).unlink(missing_ok=True)  # stale: box is down
             boxmod.up(b)
         try:
-            ok = print_results([*doc.full(b), doc.check_22()])  # 22 is host-level: once per call
+            # 22 and 23 are host-level: once per call, and not in doc.full, so the
+            # update job's scratch doctor never runs them (PLAN §4)
+            ok = print_results([*doc.full(b), doc.check_22(), doc.check_23()])
         finally:
             if started:  # stop it again unless pinned or another session uses it
                 why = stop_if_idle(b)
@@ -1167,10 +1193,8 @@ def cmd_schedule_add(args) -> int:
             raise CliError(f"schedule {args.name} exists for {b.name}; use --force to replace it")
         old = schedule.load_job(b.name, args.name)
     what = "command" if kind == "cmd" else "prompt"
-    try:
-        data = Path(cmd_file or args.prompt_file).read_bytes()
-    except OSError as e:
-        raise CliError(f"cannot read {what} file: {e}") from None
+    src = read_job_file(cmd_file or args.prompt_file, b.profile, what)
+    data = src.data
     prog, extra = schedule.program_args()
     label = schedule.label_for(b.name, args.name)
     job = {
@@ -1187,7 +1211,7 @@ def cmd_schedule_add(args) -> int:
         "argv": schedule.fire_argv(prog, b.name, args.name),
         "env": schedule.job_env(extra),
         "created": schedule.now_iso(),
-        "source": str(Path(cmd_file or args.prompt_file).resolve()),
+        "source": src.path,
         "source_sha256": hashlib.sha256(data).hexdigest(),
     }
     if msg := code_mount_problem(b.profile, schedule.job_code_paths(job)):
@@ -1228,10 +1252,20 @@ def cmd_schedule_add(args) -> int:
     return 0
 
 
+def hook_warning(cfg: paths.Config) -> str | None:
+    """`schedule add` / `edit` (PLAN §2.7): a warning when the program check
+    refuses fire_command. The job itself is fine, so it is not refused."""
+    if cfg.fire_command is None or not (why := hostcmd.check(cfg.fire_command)):
+        return None
+    return f"warning: the fire hook (fire_command) will not run: {why}"
+
+
 def schedule_warnings(b: boxmod.Box, agent: str | None, model: str | None,
                       extra: dict) -> list[str]:  # fmt: skip
     error, warns = sched_check(b.profile, b.cfg, agent, model)
     out = [f"warning: {x}" for x in ([error] if error else []) + warns]
+    if hook := hook_warning(b.cfg):
+        out.append(hook)
     if "PYTHONPATH" in extra:
         out.append(
             "warning: no installed `agentbox` command was found, so the job runs "
@@ -1274,12 +1308,11 @@ def cmd_schedule_edit(args) -> int:
     jd = Path(job["dir"])
     what = "command" if kind == "cmd" else "prompt"
     if new_file is not None:
-        try:
-            data = Path(new_file).read_bytes()
-        except OSError as e:
-            raise CliError(f"cannot read {what} file: {e}") from None
+        # The mount rule needs the profile's mounts: no profile, no read.
+        src = read_job_file(new_file, boxmod.load(args.profile).profile, what)
+        data = src.data
         schedule.write_private(jd / schedule.job_file(kind), data)
-        job["source"] = str(Path(new_file).resolve())
+        job["source"] = src.path
         job["source_sha256"] = hashlib.sha256(data).hexdigest()
         print(f"{args.profile}/{args.name}: {what} replaced")
     if args.timeout is not None:
@@ -1287,6 +1320,9 @@ def cmd_schedule_edit(args) -> int:
         print(f"{args.profile}/{args.name}: timeout {args.timeout}")
     if new_file is not None or args.timeout is not None:
         schedule.write_private(jd / "job.json", (json.dumps(job, indent=1) + "\n").encode())
+    with contextlib.suppress(paths.ConfigError):  # a config error shows in every other command
+        if hook := hook_warning(paths.load_config()):
+            err(hook)
     return 0
 
 
@@ -1443,6 +1479,12 @@ def cmd_schedule_report(args) -> int:
                                  investigate=not args.no_investigate, cfg=cfg,
                                  scrubber=scrubber)  # fmt: skip
         outs = cfg.report_outputs if args.post else (("json",) if args.json else ("stdout",))
+        if "command" in outs and (note := report_outputs.command_refusal(cfg)):
+            # PLAN §2.8: the report says so; the other outputs deliver as usual
+            rep.host_notes.append(note)
+            outs = tuple(o for o in outs if o != "command")
+            if not outs:
+                raise report_outputs.OutputError(note)
         failures = []
         for name in outs:
             out = report_outputs.OUTPUTS[name]

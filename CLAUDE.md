@@ -36,3 +36,5 @@ ollama) with controlled filesystem, network, secrets, and MCP access.
 
 - Builders: `subagent_type: builder`. Validators: `subagent_type: reviewer`.
   Design review: `subagent_type: design-reviewer` (adversarial).
+
+Backlog lives in ~/Projects/odin; use the odin-backlog skill.

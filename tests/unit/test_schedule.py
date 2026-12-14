@@ -970,6 +970,8 @@ def posts(roots, monkeypatch):
     store.write_text(json.dumps({"AGENTBOX__SHARED_SLACK_WEBHOOK_URL": HOOK}))
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(notify, "post", lambda url, text, timeout: calls.append((url, text)))
+    # Fixed run-time clock: the texts say "0s" however slow the host is.
+    monkeypatch.setattr(schedule, "_run_clock", lambda: 100.0)
     return calls
 
 
@@ -997,6 +999,16 @@ def test_notify_ok_posts_once_with_the_last_transcript_line(roots, posts):
     assert schedule.fire("fx", "eurusd", lambda *a: (0, rd), ok_preflight) == 0
     assert posts == [(HOOK, "agentbox fx/eurusd: ok (exit 0, 0s) — == check: ECB date 2026-10-05")]
     assert last_of(job)["notify"] == "ok" and hist_of(job)[-1]["notify"] == "ok"
+
+
+def test_notify_reports_the_measured_run_time(roots, posts, monkeypatch):
+    """The text shows the time between the start and the end of the fire."""
+    ticks = iter([1000.0, 1075.0])
+    monkeypatch.setattr(schedule, "_run_clock", lambda: next(ticks))
+    make_job(roots, schedule.Spec(every=60), kind="cmd")
+    rd = transcript_run(roots, "script done\n")
+    assert schedule.fire("p1", "daily", lambda *a: (0, rd), ok_preflight) == 0
+    assert posts == [(HOOK, "agentbox p1/daily: ok (exit 0, 1m15s) — script done")]
 
 
 def test_notify_nonzero_exit(roots, posts):

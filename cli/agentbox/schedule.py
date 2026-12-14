@@ -122,6 +122,11 @@ class Cron:
     dow: tuple[int, ...] | None  # 0 = Sunday
 
 
+# Clock for the run time in the notify text (seconds since the fire started).
+# Only that measurement uses it; deadlines use time.monotonic. Tests fix it.
+_run_clock = time.monotonic
+
+
 def _num(tok: str, lo: int, names: list[str] | None, field: str) -> int:
     if tok.isdigit():
         return int(tok)
@@ -1006,7 +1011,7 @@ def fire(profile: str, name: str, runner, preflight, wait: float | None = None,
     trigger, trigger_error = fire_trigger()
     base = {"profile": profile, "name": name, "kind": kind, "agent": agent, "trigger": trigger,
             "start": now_iso()}  # fmt: skip
-    t0 = time.monotonic()
+    t0 = _run_clock()
     waited = [0.0]  # one update-wait budget for the whole fire
 
     def wait_free() -> bool:
@@ -1133,7 +1138,7 @@ def fire(profile: str, name: str, runner, preflight, wait: float | None = None,
         rec.pop("pid", None)
         if notify.wanted():
             record(jd, rec, history=False)  # the true outcome is on disk before the post
-            kw = {"outcome": outcome, "seconds": time.monotonic() - t0,
+            kw = {"outcome": outcome, "seconds": _run_clock() - t0,
                   "timeout": fmt_every(limit) if limit else None,
                   "transcript": Path(rd) / "transcript.log" if rd else None,
                   "note": note or msg}  # fmt: skip

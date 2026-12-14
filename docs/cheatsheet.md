@@ -8,7 +8,7 @@ header-includes:
   - \pagenumbering{gobble}
 ---
 
-# agentbox cheatsheet (1.3.0)
+# agentbox cheatsheet (1.4.0)
 
 ## First session
 

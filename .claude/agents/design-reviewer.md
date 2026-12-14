@@ -2,7 +2,7 @@
 name: design-reviewer
 description: Adversarial engineering architect. Attacks a design or implementation plan to find defects in security, correctness, feasibility, and operability before code is written. Give it the plan path and the requirements path. It reports findings and a verdict; it does not edit the plan.
 tools: Read, Glob, Grep, Bash, WebFetch, WebSearch
-model: claude-fable-5-1
+model: claude-fable-5-2
 effort: high
 ---
 

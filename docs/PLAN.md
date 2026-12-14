@@ -191,9 +191,11 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
     breaks at each release. `versions.env` pins `GH_VERSION` and
     `GH_SHA256`. The build stage downloads the file from the GitHub release,
     checks the pinned sha256, and checks it again against the published
-    `gh_<version>_checksums.txt`. The final stage installs the file with
-    `apt-get` (so its dependencies resolve), deletes it, and fails the build
-    if `gh --version` does not report `GH_VERSION`.
+    `gh_<version>_checksums.txt`. The final stage bind-mounts the file from
+    the build stage for the install step only (`RUN --mount=type=bind`), so
+    it never enters an image layer, and installs it with `apt-get` (so its
+    dependencies resolve). The build fails if `gh --version` does not report
+    `GH_VERSION`.
   - Python — the latest patch release of one CPython line (`PYTHON_LINE`,
     3.14 today), pinned in `versions.env` as `PYTHON_VERSION`, installed
     with `uv python install`; `python3`/`python` symlinked to it. `uv` also

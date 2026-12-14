@@ -40,6 +40,14 @@ def test_agent_image_installs_gh_from_the_pinned_release_deb():
     assert 'echo "${GH_SHA256}  ${f}" | sha256sum -c -' in dockerfile
     assert '"claude-code=${CLAUDE_CODE_VERSION}" /tmp/gh.deb' in dockerfile
     assert '= "${GH_VERSION}"' in dockerfile
+    # The file is bind-mounted on the install RUN: no COPY layer, and no rm (a
+    # bind-mounted file cannot be deleted, so an rm would fail every build).
+    mount = "--mount=type=bind,from=fetch,source=/out/gh.deb,target=/tmp/gh.deb"
+    assert "COPY --from=fetch /out/gh.deb" not in dockerfile
+    assert "rm -f /tmp/gh.deb" not in dockerfile
+    install_runs = [s for s in dockerfile.split("\nRUN ") if "/tmp/gh.deb" in s]
+    assert len(install_runs) == 1
+    assert install_runs[0].startswith(mount)
 
 
 def test_apt_latest():

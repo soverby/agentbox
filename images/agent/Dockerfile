@@ -89,9 +89,11 @@ RUN userdel -r ubuntu \
       --shell /bin/bash agent
 
 COPY --from=fetch /out/claude-code.asc /etc/apt/keyrings/claude-code.asc
-COPY --from=fetch /out/gh.deb /tmp/gh.deb
+# gh.deb is bind-mounted from the fetch stage for this RUN only, so it never
+# enters a layer. Do not rm it: a bind-mounted file cannot be deleted.
 # ca-certificates first: apt needs it to reach the https repository.
-RUN apt-get update \
+RUN --mount=type=bind,from=fetch,source=/out/gh.deb,target=/tmp/gh.deb \
+    apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
  && chmod 0644 /etc/apt/keyrings/* \
  && echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" \
@@ -100,7 +102,6 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl git jq ripgrep unzip less build-essential make \
       "claude-code=${CLAUDE_CODE_VERSION}" /tmp/gh.deb \
- && rm -f /tmp/gh.deb \
  && [ "$(gh --version | sed -n '1s/^gh version \([^ ]*\) .*/\1/p')" = "${GH_VERSION}" ] \
  && if dpkg -s sudo >/dev/null 2>&1; then apt-get purge -y sudo; fi \
  && rm -rf /var/lib/apt/lists/*

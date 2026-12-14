@@ -571,7 +571,7 @@ agentbox does not solve these risks. It documents them.
 | --- | --- | --- |
 | Ubuntu base | Image digest | `images/agent/versions.env` |
 | Claude Code | apt version; repository key fingerprint checked at build | `versions.env` |
-| GitHub CLI | apt version; key fingerprints checked | `versions.env` |
+| GitHub CLI | Version and SHA-256 of the release `.deb` (also checked against `gh_<v>_checksums.txt`) | `versions.env`, `images/agent/Dockerfile` |
 | Node.js | Version and SHA-256 (also checked against `SHASUMS256.txt`) | `versions.env`, `images/mcp-gateway/Dockerfile` |
 | Codex, Pi | npm version, `--ignore-scripts` | `versions.env`, `images/agent/Dockerfile` |
 | pi-mcp-adapter | Version and committed lockfile, `npm ci --ignore-scripts` | `images/agent/pi-mcp-adapter/` |

@@ -35,8 +35,11 @@ def test_agent_image_installs_gh_from_the_pinned_release_deb():
         assert gone not in dockerfile, gone
     assert dockerfile.count("ARG GH_VERSION") == 2  # fetch stage and final stage
     assert "ARG GH_SHA256" in dockerfile
-    assert "sha256sum -c" in dockerfile and "_checksums.txt" in dockerfile
-    assert "/tmp/gh.deb" in dockerfile and '= "${GH_VERSION}"' in dockerfile
+    # The gh lines themselves (node, uv and ollama also use sha256sum -c).
+    assert 'grep " ${f}\\$" "gh_${GH_VERSION}_checksums.txt" | sha256sum -c -' in dockerfile
+    assert 'echo "${GH_SHA256}  ${f}" | sha256sum -c -' in dockerfile
+    assert '"claude-code=${CLAUDE_CODE_VERSION}" /tmp/gh.deb' in dockerfile
+    assert '= "${GH_VERSION}"' in dockerfile
 
 
 def test_apt_latest():

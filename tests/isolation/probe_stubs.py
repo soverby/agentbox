@@ -229,7 +229,8 @@ def serve_dns(a: argparse.Namespace) -> None:
             log_line(a.log, {"event": "bad-query", "peer": peer[0], "error": str(e)})
             continue
         answers, rcode, kind = zone.answer(qname, qtype)
-        s.sendto(build_response(data, answers, rcode), peer)
+        # Log before the reply: a client that reads the log after the reply
+        # must find this query in it.
         log_line(
             a.log,
             {
@@ -240,6 +241,7 @@ def serve_dns(a: argparse.Namespace) -> None:
                 "kind": kind,
             },
         )
+        s.sendto(build_response(data, answers, rcode), peer)
 
 
 # ---------------------------------------------------------------- TCP

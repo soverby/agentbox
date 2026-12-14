@@ -19,11 +19,13 @@ def _names_version(comment: str, value: str) -> bool:
 
 def test_no_versions_env_comment_names_a_current_version():
     """`agentbox update` rewrites values only, so a version in a comment goes stale at the next
-    bump. Write <KEY> instead (for example v<NODE_VERSION>)."""
+    bump (and `--python-line` changes PYTHON_LINE). Write <KEY> instead (for example
+    v<NODE_VERSION>). Not checked: UBUNTU_IMAGE (its `ubuntu:24.04` tag is a fixed line),
+    the *_SHA256 keys and PYTHON_LINE_EOL."""
     text = ENV_FILE.read_text()
     env = update.read_env(text)
-    versions = {k: v for k, v in env.items() if k.endswith("_VERSION")}
-    assert versions, "no *_VERSION keys parsed"
+    versions = {k: v for k, v in env.items() if k.endswith("_VERSION") or k == "PYTHON_LINE"}
+    assert "PYTHON_LINE" in versions and "NODE_VERSION" in versions, "pins not parsed"
     found = [(k, c) for c in _comments(text) for k, v in versions.items() if _names_version(c, v)]
     assert not found, f"comment names the current value of a pin: {found}"
 

@@ -1643,7 +1643,7 @@ def test_versions_env_has_the_python_pins_with_sources():
         assert upd.value_problem(k, env[k], env) is None
         prev = text.splitlines()[text.splitlines().index(f"{k}={env[k]}") - 1]
         assert prev.startswith("# "), f"{k} needs a source comment"
-    assert "pep-0745" in text
+    assert "https://peps.python.org/" in text  # the schedule PEP; its number follows the line
 
 
 def test_build_passes_every_versions_env_line_as_a_build_arg():

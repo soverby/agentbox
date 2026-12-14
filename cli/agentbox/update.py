@@ -174,7 +174,7 @@ def gh_release(repo: str, asset: str, fetch=_json) -> tuple[str, str]:
     """(version, sha256) of the latest release of `repo`. `asset` may hold
     `{version}` (the tag without a leading `v`) when the file name has the version."""
     d = fetch(f"https://api.github.com/repos/{repo}/releases/latest")
-    tag = d["tag_name"].lstrip("v")
+    tag = d["tag_name"].removeprefix("v")
     asset = asset.replace("{version}", tag)
     for a in d.get("assets", []):
         if a["name"] == asset:

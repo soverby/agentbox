@@ -21,8 +21,22 @@ def test_read_write_env():
 def test_real_versions_env_parses():
     env = update.read_env((ROOT / "images/agent/versions.env").read_text())
     for k in ("CLAUDE_CODE_VERSION", "NODE_VERSION", "PYTHON_VERSION", "UBUNTU_IMAGE",
-              "PYTHON_LINE", "PYTHON_LINE_EOL"):  # fmt: skip
+              "PYTHON_LINE", "PYTHON_LINE_EOL", "GH_VERSION", "GH_SHA256"):  # fmt: skip
         assert k in env
+    assert "GH_KEY_FPRS" not in env
+    for k in ("GH_VERSION", "GH_SHA256"):
+        assert update.value_problem(k, env[k]) is None, k
+
+
+def test_agent_image_installs_gh_from_the_pinned_release_deb():
+    """No gh apt path is left; every GH pin of versions.env is a build ARG."""
+    dockerfile = (ROOT / "images/agent/Dockerfile").read_text()
+    for gone in ("githubcli", "cli.github.com", "github-cli", "GH_KEY_FPRS"):
+        assert gone not in dockerfile, gone
+    assert dockerfile.count("ARG GH_VERSION") == 2  # fetch stage and final stage
+    assert "ARG GH_SHA256" in dockerfile
+    assert "sha256sum -c" in dockerfile and "_checksums.txt" in dockerfile
+    assert "/tmp/gh.deb" in dockerfile and '= "${GH_VERSION}"' in dockerfile
 
 
 def test_apt_latest():
@@ -51,6 +65,86 @@ def test_node_python_gh():
     assert update.gh_release("o/r", "a.tar", fetch=lambda url: d) == ("0.35.0", "ab")
     with pytest.raises(update.UpdateError):
         update.gh_release("o/r", "b.tar", fetch=lambda url: d)
+
+
+GH_SHA = "e" * 64
+GH_DEB = "gh_2.107.0_linux_amd64.deb"
+
+
+def gh_fetch(tag="v2.107.0", assets=None):
+    """A fake api.github.com answer for cli/cli; no network."""
+    if assets is None:
+        assets = [
+            {"name": "gh_2.107.0_checksums.txt", "digest": "sha256:" + "1" * 64},
+            {"name": GH_DEB, "digest": "sha256:" + GH_SHA},
+        ]
+
+    def fetch_json(url):
+        if url == "https://api.github.com/repos/cli/cli/releases/latest":
+            return {"tag_name": tag, "assets": assets}
+        raise OSError("offline")
+
+    return fetch_json
+
+
+def gh_lookup(monkeypatch, fetch_json):
+    class R:
+        stdout = '{"digest": "sha256:abc"}'
+
+    monkeypatch.setattr(update.docker, "run", lambda *a, **k: R())
+    return update.lookup({}, fetch_json, lambda u: b"")
+
+
+def test_lookup_gh_version_and_sha_together(monkeypatch):
+    out = gh_lookup(monkeypatch, gh_fetch())
+    assert out["GH_VERSION"] == "2.107.0" and out["GH_SHA256"] == GH_SHA
+
+
+def test_lookup_gh_tag_without_v(monkeypatch):
+    out = gh_lookup(monkeypatch, gh_fetch(tag="2.107.0"))
+    assert out["GH_VERSION"] == "2.107.0" and out["GH_SHA256"] == GH_SHA
+
+
+@pytest.mark.parametrize(
+    "assets, why",
+    [
+        ([{"name": "gh_2.107.0_checksums.txt", "digest": "sha256:" + GH_SHA}], "missing"),
+        ([{"name": "gh_2.106.0_linux_amd64.deb", "digest": "sha256:" + GH_SHA}], "missing"),
+        ([{"name": GH_DEB}], "no sha256 digest"),
+        ([{"name": GH_DEB, "digest": None}], "no sha256 digest"),
+        ([{"name": GH_DEB, "digest": "sha1:" + "e" * 40}], "no sha256 digest"),
+        ([{"name": GH_DEB, "digest": "sha256:" + "E" * 64}], "GH_SHA256"),
+        ([{"name": GH_DEB, "digest": "sha256:" + "e" * 63}], "GH_SHA256"),
+        ([{"name": GH_DEB, "digest": "sha256:" + "g" * 64}], "GH_SHA256"),
+    ],
+)
+def test_lookup_gh_bad_release_fails_both_keys(monkeypatch, assets, why):
+    out = gh_lookup(monkeypatch, gh_fetch(assets=assets))
+    for k in ("GH_VERSION", "GH_SHA256"):
+        assert out[k].startswith(update.FAILED) and why in out[k], (k, out[k])
+
+
+def test_lookup_gh_bad_tag_fails_both_keys(monkeypatch):
+    bad = "2.107.0\x1b]0;PWN"
+    asset = {"name": f"gh_{bad}_linux_amd64.deb", "digest": "sha256:" + GH_SHA}
+    out = gh_lookup(monkeypatch, gh_fetch(tag="v" + bad, assets=[asset]))
+    for k in ("GH_VERSION", "GH_SHA256"):
+        assert out[k].startswith(update.FAILED), k
+
+
+def test_lookup_gh_does_not_read_the_apt_repository(monkeypatch):
+    urls = []
+
+    def fetch(url):
+        urls.append(url)
+        return b""
+
+    class R:
+        stdout = '{"digest": "sha256:abc"}'
+
+    monkeypatch.setattr(update.docker, "run", lambda *a, **k: R())
+    update.lookup({}, gh_fetch(), fetch)
+    assert not any("cli.github.com" in u for u in urls)
 
 
 def test_table():
@@ -166,7 +260,7 @@ def test_lookup_failure_marks_only_its_keys(monkeypatch):
     def fetch(url):
         if "SHASUMS" in url:
             return f"{'a' * 64}  node-v24.9.9-linux-x64.tar.xz\n".encode()
-        return b"Package: claude-code\nVersion: 2.1.300-1\n\nPackage: gh\nVersion: 2.200.0\n"
+        return b"Package: claude-code\nVersion: 2.1.300-1\n"
 
     class R:
         stdout = '{"digest": "sha256:abc"}'
@@ -176,6 +270,8 @@ def test_lookup_failure_marks_only_its_keys(monkeypatch):
     assert out["OLLAMA_VERSION"].startswith(update.FAILED)
     assert out["OLLAMA_SHA256"].startswith(update.FAILED)
     assert out["UV_VERSION"].startswith(update.FAILED)
+    assert out["GH_VERSION"].startswith(update.FAILED)
+    assert out["GH_SHA256"].startswith(update.FAILED)
     assert out["NODE_VERSION"] == "24.9.9" and out["NODE_SHA256"] == "a" * 64
     assert out["CLAUDE_CODE_VERSION"] == "2.1.300-1"
     rows = {r.key: r for r in update.table({"OLLAMA_VERSION": "1", "NODE_VERSION": "1"}, out)}
@@ -217,6 +313,7 @@ def test_lookup_rejects_injected_values(monkeypatch):
             return {"tag_name": "v1.2.3", "assets": [
                 {"name": "ollama-linux-amd64.tar.zst", "digest": "sha256:" + "A" * 64},
                 {"name": "uv-x86_64-unknown-linux-gnu.tar.gz", "digest": "sha256:" + "b" * 64},
+                {"name": "gh_1.2.3_linux_amd64.deb", "digest": "sha256:" + "d" * 64},
             ]}  # fmt: skip
         if "nodejs.org" in url:
             return [{"version": "v24." + PAYLOAD}]
@@ -241,6 +338,7 @@ def test_lookup_rejects_injected_values(monkeypatch):
               "NODE_SHA256", "OLLAMA_VERSION", "OLLAMA_SHA256", "UBUNTU_IMAGE"):  # fmt: skip
         assert out[k].startswith(update.FAILED), k
     assert out["UV_VERSION"] == "1.2.3" and out["UV_SHA256"] == "b" * 64
+    assert out["GH_VERSION"] == "1.2.3" and out["GH_SHA256"] == "d" * 64
     assert out["PYTHON_VERSION"] == "3.14.9"
     rows = update.table({k: "1" for k in out}, out)
     txt = update.format_table(rows)

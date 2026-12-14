@@ -20,9 +20,6 @@ from . import docker, images, term
 
 UA = {"User-Agent": "agentbox-update"}
 LINE_RE = re.compile(r"([A-Z][A-Z0-9_]*)=(.*)")
-# Pins that are not looked up (public key fingerprints: changed by hand after
-# checking the vendor docs).
-MANUAL = ("CLAUDE_KEY_FPR", "GH_KEY_FPRS")
 FAILED = "(failed"  # prefix of a lookup value that could not be fetched
 # Looked-up values come from the network: each must match its kind (P8).
 VERSION_RE = re.compile(r"[0-9A-Za-z.+~:@-]{1,80}")
@@ -174,8 +171,11 @@ def python_new_line(releases: list, line: str) -> str | None:
 
 
 def gh_release(repo: str, asset: str, fetch=_json) -> tuple[str, str]:
+    """(version, sha256) of the latest release of `repo`. `asset` may hold
+    `{version}` (the tag without a leading `v`) when the file name has the version."""
     d = fetch(f"https://api.github.com/repos/{repo}/releases/latest")
     tag = d["tag_name"].lstrip("v")
+    asset = asset.replace("{version}", tag)
     for a in d.get("assets", []):
         if a["name"] == asset:
             dig = a.get("digest") or ""
@@ -224,8 +224,11 @@ def lookup(
         "https://downloads.claude.ai/claude-code/apt/stable/dists/stable/main/binary-amd64/Packages"
     )
     _try(out, ("CLAUDE_CODE_VERSION",), lambda: apt_latest(fetch(claude).decode(), "claude-code"))
-    gh = "https://cli.github.com/packages/dists/stable/main/binary-amd64/Packages"
-    _try(out, ("GH_VERSION",), lambda: apt_latest(fetch(gh).decode(), "gh"))
+    _try(
+        out,
+        ("GH_VERSION", "GH_SHA256"),
+        lambda: gh_release("cli/cli", "gh_{version}_linux_amd64.deb", fetch_json),
+    )
 
     def node() -> tuple[str, str]:
         major = current.get("NODE_VERSION", "24").split(".")[0]

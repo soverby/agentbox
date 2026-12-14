@@ -1488,8 +1488,7 @@ rebuilds the agent image, and runs the full doctor on a scratch profile. If
 a step fails, it restores the old pins and the previous image. Each
 looked-up value must have the correct form (version, SHA-256, or image
 digest); a lookup that fails or returns a bad value leaves that pin
-unchanged. Key fingerprints (`CLAUDE_KEY_FPR`,
-`GH_KEY_FPRS`) change only by hand.
+unchanged. The key fingerprint `CLAUDE_KEY_FPR` changes only by hand.
 
 `update` keeps Python in its line (`PYTHON_LINE` in `versions.env`): it moves
 `PYTHON_VERSION` to the newest `3.N.x` release of that line, and only when

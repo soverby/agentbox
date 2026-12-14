@@ -186,7 +186,14 @@ Per profile, one Compose project `agentbox-<profile>` with two networks:
     copies only `bin/ollama`.
     Docker Desktop on macOS has no GPU passthrough; models run on the host or
     on Modal.
-  - GitHub CLI `gh` — official apt repository.
+  - GitHub CLI `gh` — the release `.deb` (`gh_<version>_linux_amd64.deb`).
+    The apt repository of `gh` keeps only the newest build, so an apt pin
+    breaks at each release. `versions.env` pins `GH_VERSION` and
+    `GH_SHA256`. The build stage downloads the file from the GitHub release,
+    checks the pinned sha256, and checks it again against the published
+    `gh_<version>_checksums.txt`. The final stage installs the file with
+    `apt-get` (so its dependencies resolve), deletes it, and fails the build
+    if `gh --version` does not report `GH_VERSION`.
   - Python — the latest patch release of one CPython line (`PYTHON_LINE`,
     3.14 today), pinned in `versions.env` as `PYTHON_VERSION`, installed
     with `uv python install`; `python3`/`python` symlinked to it. `uv` also

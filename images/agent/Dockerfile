@@ -10,7 +10,8 @@ ARG UBUNTU_IMAGE=must-be-set-by-build.sh
 # reaches the final image except the files copied explicitly below.
 FROM ${UBUNTU_IMAGE} AS fetch
 ARG CLAUDE_KEY_FPR
-ARG GH_KEY_FPRS
+ARG GH_VERSION
+ARG GH_SHA256
 ARG NODE_VERSION
 ARG NODE_SHA256
 ARG OLLAMA_VERSION
@@ -30,14 +31,15 @@ RUN curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o claude-code.a
  && echo "claude-code primary key fingerprint: ${got}" \
  && [ "${got}" = "${CLAUDE_KEY_FPR}" ] \
  || { echo "FATAL: claude-code signing key fingerprint mismatch" >&2; exit 1; }
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o githubcli-archive-keyring.gpg \
- && got=$(gpg --show-keys --with-colons githubcli-archive-keyring.gpg | awk -F: '$1=="pub"{p=1;next} $1=="fpr"&&p{print $10;p=0}') \
- && echo "gh keyring primary key fingerprints: ${got}" \
- && for f in ${got}; do \
-      case " ${GH_KEY_FPRS} " in *" ${f} "*) ;; \
-        *) echo "FATAL: unexpected gh key fingerprint ${f}" >&2; exit 1;; esac; \
-    done \
- && [ -n "${got}" ]
+
+# GitHub CLI: release .deb, pinned sha256, cross-checked against the published
+# checksums file. The apt repository of gh keeps only the newest build.
+RUN f="gh_${GH_VERSION}_linux_amd64.deb" \
+ && curl -fsSLO "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${f}" \
+ && curl -fsSLO "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" \
+ && grep " ${f}\$" "gh_${GH_VERSION}_checksums.txt" | sha256sum -c - \
+ && echo "${GH_SHA256}  ${f}" | sha256sum -c - \
+ && mv "${f}" gh.deb && rm -f "gh_${GH_VERSION}_checksums.txt"
 
 # Node.js: pinned sha256, cross-checked against the published SHASUMS256.txt.
 RUN f="node-v${NODE_VERSION}-linux-x64.tar.xz" \
@@ -87,19 +89,19 @@ RUN userdel -r ubuntu \
       --shell /bin/bash agent
 
 COPY --from=fetch /out/claude-code.asc /etc/apt/keyrings/claude-code.asc
-COPY --from=fetch /out/githubcli-archive-keyring.gpg /etc/apt/keyrings/githubcli-archive-keyring.gpg
-# ca-certificates first: apt needs it to reach the two https repositories.
+COPY --from=fetch /out/gh.deb /tmp/gh.deb
+# ca-certificates first: apt needs it to reach the https repository.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
  && chmod 0644 /etc/apt/keyrings/* \
  && echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" \
       > /etc/apt/sources.list.d/claude-code.list \
- && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-      > /etc/apt/sources.list.d/github-cli.list \
  && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl git jq ripgrep unzip less build-essential make \
-      "claude-code=${CLAUDE_CODE_VERSION}" "gh=${GH_VERSION}" \
+      "claude-code=${CLAUDE_CODE_VERSION}" /tmp/gh.deb \
+ && rm -f /tmp/gh.deb \
+ && [ "$(gh --version | sed -n '1s/^gh version \([^ ]*\) .*/\1/p')" = "${GH_VERSION}" ] \
  && if dpkg -s sudo >/dev/null 2>&1; then apt-get purge -y sudo; fi \
  && rm -rf /var/lib/apt/lists/*
 

@@ -76,6 +76,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(docker, "run", w.fake.run)
     monkeypatch.setattr(docker, "image_id", lambda ref: w.images.get(ref))
     monkeypatch.setattr(schedule, "now_iso", lambda: w.at)
+    # Fixed run-time clock: notify texts say "0s" however slow the host is.
+    monkeypatch.setattr(schedule, "_run_clock", lambda: 100.0)
     # Slack: the secret in the env-backend store; notify.post records instead of using the network.
     (cfg / "config.toml").write_text(
         'secret_backend = "env"\nnotify_webhook_secret = "SLACK_WEBHOOK_URL"\n'
